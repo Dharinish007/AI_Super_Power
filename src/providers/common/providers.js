@@ -136,6 +136,15 @@ export const ClaudeProvider = {
     return m ? m[1] : null;
   },
 
+  isChatRoute(url) {
+    try {
+      const path = new URL(String(url || ''), 'https://claude.ai').pathname;
+      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(path);
+    } catch (_) {
+      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(String(url || ''));
+    }
+  },
+
   findInput(doc) {
     return doc.querySelector(this.inputSelector);
   },
@@ -934,6 +943,15 @@ export const GeminiProvider = {
   conversationId(url) {
     const m = String(url || '').match(/\/app\/([0-9a-f]{8,})/i) || String(url || '').match(/\/gem\/[^/]+\/([0-9a-f]{8,})/i);
     return m ? m[1] : null;
+  },
+
+  isChatRoute(url) {
+    try {
+      const path = new URL(String(url || ''), 'https://gemini.google.com').pathname;
+      return /^\/(?:app|gem\/[^/]+)(?:\/|$)/i.test(path);
+    } catch (_) {
+      return /^\/(?:app|gem\/[^/]+)(?:\/|$)/i.test(String(url || ''));
+    }
   },
 
   findInput(doc) {

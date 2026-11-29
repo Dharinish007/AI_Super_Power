@@ -183,7 +183,7 @@ export function formatReset(resetsAt, now = Date.now(), options = {}) {
     if (options.withExact) {
       const dObj = new Date(ts);
       const isToday = dObj.toDateString() === new Date(now).toDateString();
-      const timeStr = dObj.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      const timeStr = dObj.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
       const exactStr = isToday ? timeStr : `${dObj.toLocaleDateString([], { weekday: 'short' })} ${timeStr}`;
       return `${countdownStr} (${exactStr})`;
     }
@@ -203,7 +203,7 @@ export function formatReset(resetsAt, now = Date.now(), options = {}) {
     return `resets in ${d}d ${hr}h`;
   }
   const d = new Date(ts);
-  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
   return `resets ${timeStr}`;
 }
 
@@ -223,4 +223,42 @@ export function formatTokens(tokens, options = {}) {
     return `${prefix}${(Math.round(tokens / 100) / 10).toString().replace(/\.0$/, '')}K`;
   }
   return `${prefix}${(Math.round(tokens / 1e4) / 100).toString().replace(/\.0$/, '')}M`;
+}
+
+/**
+ * Pure usage state mapping for Phase 1 thresholds:
+ * - green: < 60%
+ * - amber: 60% to 85% (inclusive)
+ * - red: > 85%
+ * @param {number|null|undefined} percent
+ * @returns {'green'|'amber'|'red'|'unknown'}
+ */
+export function usageState(percent) {
+  if (percent === null || percent === undefined || !Number.isFinite(percent)) {
+    return 'unknown';
+  }
+  if (percent < 60) return 'green';
+  if (percent <= 85) return 'amber';
+  return 'red';
+}
+
+/**
+ * Formats a reset timestamp in plain clock format ("resets 2:30 PM" or "resets Wed 9:30 AM").
+ * Returns null if missing or invalid.
+ * @param {string|number|null|undefined} resetsAt
+ * @param {number} [now=Date.now()]
+ * @returns {string|null}
+ */
+export function formatClockReset(resetsAt, now = Date.now()) {
+  if (!resetsAt) return null;
+  const ts = typeof resetsAt === 'number' ? resetsAt : Date.parse(resetsAt);
+  if (!Number.isFinite(ts)) return null;
+  const d = new Date(ts);
+  const nowDate = new Date(now);
+  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
+  if (d.toDateString() === nowDate.toDateString()) {
+    return `resets ${timeStr}`;
+  }
+  const dayStr = d.toLocaleDateString([], { weekday: 'short' });
+  return `resets ${dayStr} ${timeStr}`;
 }

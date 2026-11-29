@@ -158,6 +158,7 @@ export class Widgets {
     this.cap = null;
     this.loaded = false;
     this.hidden = false;
+    this._routeVisible = true;
     this.drawerOpen = false; // Collapsed on first load
     this.devOpen = false;
     this.run = null;
@@ -254,7 +255,7 @@ export class Widgets {
     document.getElementById('chatgpt-context-monitor-glance')?.remove();
     const host = document.createElement('div');
     host.id = 'chatgpt-context-monitor-glance';
-    host.style.cssText = 'display:flex;flex-direction:column;align-items:stretch;width:100%;position:relative;z-index:30;margin:0 0 8px;contain:layout style;';
+    host.style.cssText = 'display:flex;flex-direction:column;align-items:stretch;width:100%;position:relative;z-index:30;margin:0 0 -6px;contain:layout style;';
     const shadow = host.attachShadow({ mode: 'open' });
     h('style', null, shadow, STYLES + WIDGET_CSS);
 
@@ -323,31 +324,48 @@ export class Widgets {
 
   _syncComposerTheme(anchor, input) {
     if (!this.glance?.host || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return;
-    const candidates = [
-      anchor,
-      anchor?.querySelector?.('fieldset, .text-input-field, .input-area, [data-testid="composer"], form > div'),
-      input?.parentElement,
-      input
+    const bgCandidates = [
+      document.querySelector?.('main'),
+      document.querySelector?.('[role="main"]'),
+      document.body,
+      document.documentElement,
+      anchor
     ].filter(Boolean);
 
+    const textCandidates = [
+      document.querySelector?.('[data-testid="user-message"]'),
+      document.querySelector?.('.font-claude-response'),
+      document.querySelector?.('main'),
+      input,
+      document.body
+    ].filter(Boolean);
+
+    const isOpaqueBg = (raw) => {
+      if (!raw || raw === 'transparent' || raw === 'rgba(0, 0, 0, 0)') return false;
+      const rgba = String(raw).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (rgba) return rgba[4] === undefined || Number(rgba[4]) > 0.15;
+      if (/\/\s*0(?:\.0+)?\s*\)/.test(String(raw))) return false;
+      return true;
+    };
+
     let bg = null;
-    let border = null;
-    for (const el of candidates) {
+    for (const el of bgCandidates) {
       try {
-        const cs = window.getComputedStyle(el);
-        const rawBg = cs?.backgroundColor;
-        const m = String(rawBg || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-        if (m) {
-          const a = m[4] !== undefined ? Number(m[4]) : 1;
-          if (a > 0.15) {
-            // Force opaque surface so scrolling chat text never bleeds through
-            bg = `rgb(${m[1]}, ${m[2]}, ${m[3]})`;
-            const bc = cs?.borderColor;
-            if (bc && bc !== 'rgba(0, 0, 0, 0)' && bc !== 'transparent' && Number(cs?.borderTopWidth?.replace('px', '') || 0) > 0) {
-              border = bc;
-            }
-            break;
-          }
+        const rawBg = window.getComputedStyle(el)?.backgroundColor;
+        if (isOpaqueBg(rawBg)) {
+          bg = rawBg;
+          break;
+        }
+      } catch (_) {}
+    }
+
+    let textCol = null;
+    for (const el of textCandidates) {
+      try {
+        const col = window.getComputedStyle(el)?.color;
+        if (col && col !== 'rgba(0, 0, 0, 0)' && col !== 'transparent') {
+          textCol = col;
+          break;
         }
       } catch (_) {}
     }
@@ -355,8 +373,10 @@ export class Widgets {
     if (bg) this.glance.host.style.setProperty('--acm-composer-bg', bg);
     else this.glance.host.style.removeProperty('--acm-composer-bg');
 
-    if (border) this.glance.host.style.setProperty('--acm-composer-border', border);
-    else this.glance.host.style.removeProperty('--acm-composer-border');
+    this.glance.host.style.removeProperty('--acm-composer-border');
+
+    if (textCol) this.glance.host.style.setProperty('--acm-composer-text', textCol);
+    else this.glance.host.style.removeProperty('--acm-composer-text');
   }
 
   _findComposerAnchor(doc, input) {
@@ -526,6 +546,11 @@ export class Widgets {
     this._render();
   }
 
+  setRouteVisible(visible) {
+    this._routeVisible = Boolean(visible);
+    if (this.glance) this._render();
+  }
+
   _render() {
     if (!this.glance) return;
     const s = this.settings;
@@ -545,7 +570,7 @@ export class Widgets {
       if (this.cap.host.style.display !== capDisplay) this.cap.host.style.display = capDisplay;
     }
 
-    const glanceDisplay = s.widgets.context.enabled && this.loaded && !this.hidden ? '' : 'none';
+    const glanceDisplay = s.widgets.context.enabled && this.loaded && !this.hidden && this._routeVisible ? '' : 'none';
     if (this.glance.host.style.display !== glanceDisplay) this.glance.host.style.display = glanceDisplay;
 
     const ready = Boolean(this.vm) && this.vm.ready !== false;
@@ -713,14 +738,19 @@ export class Widgets {
       if (!badge) {
         badge = document.createElement('span');
         badge.setAttribute('data-ctx-badge', '');
-        badge.style.cssText = 'flex:none;margin-left:6px;padding:0 5px;border:1px solid currentColor;border-radius:4px;font:600 10px/16px system-ui,sans-serif;opacity:.75;';
+        badge.style.cssText = 'flex:none;margin-left:6px;padding:0 5px;border:1.5px solid currentColor;border-radius:4px;font:700 10px/16px system-ui,sans-serif;opacity:1;';
         a.appendChild(badge);
       }
       const text = `${u.pct}%`;
       if (badge.textContent !== text) badge.textContent = text;
       badge.title = `Context ${text} full (Context Monitor)`;
-      const color = u.pct > 80 ? '#F87171' : u.pct >= 50 ? '#FBBF24' : '#10A37F';
-      if (badge.style.color !== color) badge.style.color = color;
+      const borderColor = u.pct > 80 ? '#F87171' : u.pct >= 50 ? '#FBBF24' : '#10A37F';
+      if (badge.style.borderColor !== borderColor) badge.style.borderColor = borderColor;
+      const textColor = this.glance?.host?.style?.getPropertyValue?.('--acm-composer-text') || 'inherit';
+      if (badge.style.color !== textColor) badge.style.color = textColor;
+      const activeId = typeof location !== 'undefined' ? chatIdFromHref(location.href) : null;
+      const isActiveRow = a.getAttribute('aria-current') === 'page' || (activeId && id === activeId) || Boolean(a.parentElement?.querySelector?.('button'));
+      badge.style.marginRight = isActiveRow ? '28px' : '0';
     }
   }
 

@@ -5928,6 +5928,1242 @@ function downloadMarkdownFile(markdown, filename = 'context-checkpoint.md') {
 }
 
 
+  // --- src/features/nav-rail/claude-user-detector.js ---
+  /**
+ * Claude User Message Detector
+ *
+ * Single module responsible for locating user-sent messages in claude.ai's DOM
+ * using stable attributes and structural selectors (no hashed/generated class names).
+ */
+
+const USER_MESSAGE_SELECTORS = [
+  '[data-testid="user-message"]',
+  '[data-message-author-role="user"]',
+  'article[data-author="user"]'
+];
+
+const PREVIEW_MAX_CHARS = 40;
+const LABEL_MAX_CHARS = 24;
+
+/**
+ * Formats raw message text and optional DOM element into rail & hover previews.
+ * @param {string} rawText
+ * @param {Element|null} [el]
+ * @returns {{ label: string, preview40: string, kind: 'text'|'code'|'attachment' }}
+ */
+function formatRailPreview(rawText, el = null) {
+  const normalized = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) {
+    if (el && typeof el.querySelector === 'function') {
+      const hasCode = Boolean(el.querySelector('pre, code'));
+      const hasAttachment = Boolean(
+        el.querySelector('img, [data-testid*="attachment"], [data-testid*="file"], [aria-label*="attachment" i], svg, canvas')
+      );
+      if (hasCode && !hasAttachment) {
+        return { label: 'Code snippet.', preview40: 'Code snippet.', kind: 'code' };
+      }
+    }
+    return { label: 'Attachment', preview40: 'Attachment', kind: 'attachment' };
+  }
+
+  const preview40 = normalized.length > PREVIEW_MAX_CHARS
+    ? `${normalized.slice(0, PREVIEW_MAX_CHARS).trimEnd()}…`
+    : normalized;
+  const label = normalized.length > LABEL_MAX_CHARS
+    ? `${normalized.slice(0, LABEL_MAX_CHARS).trimEnd()}…`
+    : normalized;
+
+  return { label, preview40, kind: 'text' };
+}
+
+/**
+ * Extracts a timestamp string from a message element or its turn wrapper if exposed.
+ * @param {Element} el
+ * @returns {string|null}
+ */
+function extractTimestamp(el) {
+  if (!el || typeof el.querySelector !== 'function') return null;
+  const scope = (typeof el.closest === 'function' && el.closest('[data-test-render-count], article, [role="listitem"]')) || el.parentElement || el;
+  const timeEl = el.querySelector('time') || scope?.querySelector?.('time');
+  if (timeEl) {
+    const dt = timeEl.getAttribute?.('datetime');
+    const text = (timeEl.textContent || '').trim();
+    if (text) return text;
+    if (dt) {
+      const parsed = new Date(dt);
+      if (!Number.isNaN(parsed.getTime())) {
+        return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      }
+    }
+  }
+  const attrTs = el.getAttribute?.('data-timestamp') || scope?.getAttribute?.('data-timestamp');
+  return attrTs ? String(attrTs).trim() : null;
+}
+
+/**
+ * Extracts clean text from a user message element without UI chrome.
+ * @param {Element} el
+ * @returns {string}
+ */
+function extractVisibleText(el) {
+  if (!el) return '';
+  if (typeof el.cloneNode === 'function' && typeof el.querySelectorAll === 'function') {
+    try {
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll?.('button, .sr-only, [aria-hidden="true"]')?.forEach((n) => n.remove());
+      return (clone.innerText || clone.textContent || '').trim();
+    } catch (_) {}
+  }
+  return (el.innerText || el.textContent || '').trim();
+}
+
+/**
+ * Filters out nested matches so each user turn is counted once.
+ * @param {Element[]} nodes
+ * @returns {Element[]}
+ */
+function filterTopLevel(nodes) {
+  const set = new Set(nodes);
+  return nodes.filter((node) => {
+    for (let p = node.parentElement; p; p = p.parentElement) {
+      if (set.has(p)) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Detects user-sent messages in document order using stable selectors.
+ * Never throws; returns `{ ok: false, messages: [], error }` on failure.
+ * @param {Document} doc
+ * @param {string[]} [customSelectors]
+ * @returns {{ ok: boolean, messages: Array<{ keyHint: string|null, text: string, label: string, preview40: string, timestamp: string|null, element: Element }>, error?: string }}
+ */
+function detectClaudeUserMessages(doc, customSelectors = null) {
+  try {
+    if (!doc || typeof doc.querySelectorAll !== 'function') {
+      return { ok: false, messages: [], error: 'Document unavailable' };
+    }
+
+    const selectors = Array.isArray(customSelectors) && customSelectors.length > 0
+      ? customSelectors
+      : USER_MESSAGE_SELECTORS;
+
+    let matched = [];
+    for (const selector of selectors) {
+      const found = Array.from(doc.querySelectorAll(selector));
+      if (found.length > 0) {
+        matched = filterTopLevel(found);
+        break;
+      }
+    }
+
+    if (matched.length === 0) {
+      return { ok: true, messages: [] };
+    }
+
+    const messages = matched.map((el) => {
+      const text = extractVisibleText(el);
+      const { label, preview40 } = formatRailPreview(text, el);
+      const timestamp = extractTimestamp(el);
+      const wrapper = typeof el.closest === 'function' ? el.closest('[data-message-id]') : null;
+      const keyHint = el.getAttribute?.('data-message-id') ||
+                      wrapper?.getAttribute?.('data-message-id') ||
+                      el.id ||
+                      null;
+      return {
+        keyHint,
+        text,
+        label,
+        preview40,
+        timestamp,
+        element: el
+      };
+    });
+
+    return { ok: true, messages };
+  } catch (err) {
+    return {
+      ok: false,
+      messages: [],
+      error: err?.message || 'Failed to detect messages'
+    };
+  }
+}
+
+
+  // --- src/features/nav-rail/nav-rail-state.js ---
+  /**
+ * Message Navigation Rail - Pure State & Windowing Logic
+ *
+ * Manages the 5-line sliding window and stable message IDs across edits,
+ * regenerations, new messages, and off-screen DOM unmounting.
+ */
+
+const RAIL_WINDOW_SIZE = 5;
+
+/**
+ * Computes the visible 5-line window slice and overflow indicators.
+ * Pure function: does not mutate inputs.
+ *
+ * @param {number} totalCount Total number of indexed user messages
+ * @param {number} activeIndex 0-based active message index
+ * @param {number} [windowSize=5] Maximum visible lines
+ * @returns {{ start: number, end: number, count: number, hasAbove: boolean, hasBelow: boolean }}
+ */
+function computeRailWindow(totalCount, activeIndex, windowSize = RAIL_WINDOW_SIZE) {
+  const total = Math.max(0, Math.floor(Number(totalCount) || 0));
+  const size = Math.max(1, Math.floor(Number(windowSize) || RAIL_WINDOW_SIZE));
+
+  if (total === 0) {
+    return { start: 0, end: 0, count: 0, hasAbove: false, hasBelow: false };
+  }
+
+  const clampedActive = Math.max(0, Math.min(Math.floor(Number(activeIndex) || 0), total - 1));
+
+  if (total <= size) {
+    return { start: 0, end: total, count: total, hasAbove: false, hasBelow: false };
+  }
+
+  const half = Math.floor(size / 2);
+  const start = Math.max(0, Math.min(clampedActive - half, total - size));
+  const end = start + size;
+
+  return {
+    start,
+    end,
+    count: end - start,
+    hasAbove: start > 0,
+    hasBelow: end < total
+  };
+}
+
+/**
+ * Reconciles newly detected DOM messages with the existing index so that
+ * message IDs remain stable across edits, regenerations, and new messages.
+ *
+ * @param {Array<Object>} prevMessages Previously indexed messages
+ * @param {Array<Object>} detectedMessages Newly detected messages from DOM
+ * @param {string|null} prevActiveId Currently active message ID
+ * @param {{ nextSeq?: number }} [seqRef] Mutable counter ref for generating unique IDs
+ * @returns {{ messages: Array<Object>, activeId: string|null, activeIndex: number }}
+ */
+function reconcileRailMessages(prevMessages = [], detectedMessages = [], prevActiveId = null, seqRef = null) {
+  const prev = Array.isArray(prevMessages) ? prevMessages : [];
+  const detected = Array.isArray(detectedMessages) ? detectedMessages : [];
+  const counter = seqRef || { nextSeq: prev.length + 1 };
+  if (typeof counter.nextSeq !== 'number' || counter.nextSeq < 1) {
+    counter.nextSeq = prev.length + 1;
+  }
+
+  const usedPrevIds = new Set();
+  const prevByKeyHint = new Map();
+  const prevByElement = new Map();
+  for (const item of prev) {
+    if (item.keyHint) prevByKeyHint.set(item.keyHint, item);
+    if (item.element) prevByElement.set(item.element, item);
+  }
+
+  const nextMessages = detected.map((det, idx) => {
+    let matched = null;
+
+    // 1. Exact DOM element reference match (survives text edits in-place)
+    if (det.element && prevByElement.has(det.element)) {
+      const candidate = prevByElement.get(det.element);
+      if (!usedPrevIds.has(candidate.id)) matched = candidate;
+    }
+
+    // 2. Stable attribute keyHint match (e.g. data-message-id)
+    if (!matched && det.keyHint && prevByKeyHint.has(det.keyHint)) {
+      const candidate = prevByKeyHint.get(det.keyHint);
+      if (!usedPrevIds.has(candidate.id)) matched = candidate;
+    }
+
+    // 3. Same index match (preserves ID on edit or regeneration at the same turn)
+    if (!matched && idx < prev.length && !usedPrevIds.has(prev[idx].id)) {
+      matched = prev[idx];
+    }
+
+    const id = matched ? matched.id : `rail-msg-${counter.nextSeq++}`;
+    usedPrevIds.add(id);
+
+    return {
+      id,
+      index: idx + 1,
+      keyHint: det.keyHint || null,
+      text: det.text || '',
+      label: det.label || '📎 Attachment',
+      preview40: det.preview40 || det.label || '📎 Attachment',
+      timestamp: det.timestamp || null,
+      element: det.element || null
+    };
+  });
+
+  if (nextMessages.length === 0) {
+    return { messages: [], activeId: null, activeIndex: 0 };
+  }
+
+  let activeIndex = nextMessages.findIndex((m) => m.id === prevActiveId);
+  if (activeIndex === -1) {
+    const prevIdx = prev.findIndex((m) => m.id === prevActiveId);
+    activeIndex = prevIdx >= 0 ? Math.min(prevIdx, nextMessages.length - 1) : 0;
+  }
+
+  return {
+    messages: nextMessages,
+    activeId: nextMessages[activeIndex].id,
+    activeIndex
+  };
+}
+
+
+  // --- src/features/nav-rail/nav-rail-styles.js ---
+  /**
+ * Message Navigation Rail - Design Tokens & Isolated Shadow DOM Styles
+ *
+ * All colors are defined via CSS custom properties in one tokens block.
+ * Uses `.ext-rail-` class prefix inside Shadow DOM for full style isolation.
+ */
+
+const NARROW_RAIL_BREAKPOINT = 900;
+
+const RAIL_TARGET_HIGHLIGHT_CSS = `
+  @keyframes ext-rail-target-flash {
+    0% { outline: 2px solid #64748B; outline-offset: 4px; background-color: rgba(100, 116, 139, 0.14); }
+    100% { outline: 2px solid transparent; outline-offset: 4px; background-color: transparent; }
+  }
+  .ext-rail-target-highlight {
+    border-radius: 8px;
+    animation: ext-rail-target-flash 1s ease-out forwards;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ext-rail-target-highlight {
+      animation: none;
+      outline: 2px solid #64748B;
+      outline-offset: 4px;
+    }
+  }
+`;
+
+const RAIL_STYLES = `
+  :host {
+    all: initial;
+    position: fixed;
+    right: 16px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 2147482900;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  /* Design Tokens (Dark default, Light override via .ext-rail-light) */
+  .ext-rail-root {
+    --ext-rail-bg: rgba(31, 31, 30, 0.92);
+    --ext-rail-surface: #2B2B29;
+    --ext-rail-border: rgba(255, 255, 255, 0.12);
+    --ext-rail-text: #ECECEB;
+    --ext-rail-muted: #A6A6A4;
+    --ext-rail-bar-muted: rgba(166, 166, 164, 0.48);
+    --ext-rail-accent: #ECECEB;
+    --ext-rail-current: #22C55E;
+    --ext-rail-dot: rgba(166, 166, 164, 0.45);
+    --ext-rail-hover-bg: rgba(255, 255, 255, 0.08);
+    --ext-rail-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    --ext-rail-space: 8px;
+
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--ext-rail-space);
+    padding: var(--ext-rail-space);
+    border-radius: 10px;
+    color: var(--ext-rail-text);
+    font-size: 12px;
+    line-height: 1.4;
+    user-select: none;
+    position: relative;
+  }
+
+  .ext-rail-root.ext-rail-light {
+    --ext-rail-bg: rgba(255, 255, 255, 0.94);
+    --ext-rail-surface: #FFFFFF;
+    --ext-rail-border: rgba(20, 20, 19, 0.14);
+    --ext-rail-text: #141413;
+    --ext-rail-muted: #5C5C5A;
+    --ext-rail-bar-muted: rgba(92, 92, 90, 0.42);
+    --ext-rail-accent: #141413;
+    --ext-rail-current: #16A34A;
+    --ext-rail-dot: rgba(92, 92, 90, 0.45);
+    --ext-rail-hover-bg: rgba(20, 20, 19, 0.05);
+    --ext-rail-shadow: 0 4px 14px rgba(20, 20, 19, 0.10);
+  }
+
+  .ext-rail-overflow {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    padding-right: 6px;
+    height: 8px;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .ext-rail-overflow.ext-rail-visible {
+    opacity: 1;
+  }
+  .ext-rail-overflow-dot {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--ext-rail-dot);
+  }
+
+  .ext-rail-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--ext-rail-space);
+    width: 100%;
+  }
+
+  .ext-rail-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .ext-rail-btn {
+    all: unset;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: var(--ext-rail-space);
+    padding: 4px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    color: var(--ext-rail-muted);
+    max-width: 192px;
+  }
+
+  .ext-rail-btn:hover {
+    background: var(--ext-rail-hover-bg);
+    color: var(--ext-rail-text);
+  }
+
+  .ext-rail-btn:focus-visible {
+    outline: 2px solid var(--ext-rail-accent);
+    outline-offset: 2px;
+  }
+
+  .ext-rail-num {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    min-width: 16px;
+    text-align: right;
+    flex: none;
+    color: var(--ext-rail-muted);
+  }
+
+  .ext-rail-bar {
+    display: block;
+    width: 16px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--ext-rail-text);
+    opacity: 0.35;
+    flex: none;
+  }
+
+  .ext-rail-btn:hover .ext-rail-bar {
+    opacity: 0.72;
+    width: 22px;
+  }
+
+  .ext-rail-btn.ext-rail-active .ext-rail-bar {
+    width: 34px;
+    height: 3.5px;
+    background: var(--ext-rail-text);
+    opacity: 1;
+    transform: translateX(-2px);
+  }
+
+  .ext-rail-btn.ext-rail-current .ext-rail-bar {
+    width: 34px;
+    height: 3.5px;
+    background: var(--ext-rail-current);
+    opacity: 1;
+  }
+
+  @keyframes ext-rail-shift-down {
+    from { opacity: 0.55; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes ext-rail-shift-up {
+    from { opacity: 0.55; transform: translateY(-6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ext-rail-bar,
+    .ext-rail-btn {
+      transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, background-color 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .ext-rail-list.ext-rail-anim-down {
+      animation: ext-rail-shift-down 180ms ease-out;
+    }
+    .ext-rail-list.ext-rail-anim-up {
+      animation: ext-rail-shift-up 180ms ease-out;
+    }
+  }
+
+  .ext-rail-status {
+    font-size: 11px;
+    color: var(--ext-rail-muted);
+    padding-right: 6px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ext-rail-fallback {
+    font-size: 11.5px;
+    color: var(--ext-rail-muted);
+    background: var(--ext-rail-surface);
+    border: 1px solid var(--ext-rail-border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    max-width: 176px;
+  }
+
+  /* Hover / Long-press Preview Card (opens to the left of the right-edge rail) */
+  .ext-rail-preview {
+    position: absolute;
+    right: calc(100% + 8px);
+    left: auto;
+    top: 0;
+    width: 224px;
+    background: var(--ext-rail-surface);
+    border: 1px solid var(--ext-rail-border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    box-shadow: var(--ext-rail-shadow);
+    color: var(--ext-rail-text);
+    pointer-events: none;
+    z-index: 10;
+    display: none;
+  }
+  .ext-rail-preview.ext-rail-preview-open {
+    display: block;
+  }
+  .ext-rail-preview-text {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ext-rail-text);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+  .ext-rail-preview-time {
+    margin-top: 4px;
+    font-size: 10.5px;
+    color: var(--ext-rail-muted);
+    white-space: nowrap;
+  }
+
+  /* Narrow viewport collapse (< 900px): dots only, no labels */
+  .ext-rail-root.ext-rail-narrow .ext-rail-label,
+  .ext-rail-root.ext-rail-narrow .ext-rail-num,
+  .ext-rail-root.ext-rail-narrow .ext-rail-status {
+    display: none;
+  }
+  .ext-rail-root.ext-rail-narrow .ext-rail-btn {
+    padding: 4px;
+  }
+  .ext-rail-root.ext-rail-narrow .ext-rail-bar {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+  .ext-rail-root.ext-rail-narrow .ext-rail-btn.ext-rail-active .ext-rail-bar {
+    width: 10px;
+    height: 10px;
+  }
+  .ext-rail-root.ext-rail-narrow .ext-rail-overflow {
+    padding-left: 2px;
+  }
+`;
+
+
+  // --- src/features/nav-rail/nav-rail.js ---
+  /**
+ * Message Navigation Rail - Shadow DOM Controller & Renderer
+ *
+ * Adds a 5-line numbered navigation rail on the left edge of claude.ai
+ * for jumping between user prompts in long conversations.
+ */
+
+
+
+
+
+const HOVER_DELAY_MS = 150;
+const LONG_PRESS_MS = 400;
+const MUTATION_DEBOUNCE_MS = 250;
+const HIGHLIGHT_MS = 1000;
+
+class ClaudeNavRail {
+  constructor(options = {}) {
+    this.doc = options.document || (typeof document !== 'undefined' ? document : null);
+    this.win = options.window || (typeof window !== 'undefined' ? window : null);
+    this.selectors = Array.isArray(options.selectors) ? options.selectors : null;
+    this.detector = options.detector || ((doc) => detectClaudeUserMessages(doc, this.selectors));
+
+    this.host = null;
+    this.shadow = null;
+    this.root = null;
+    this.topOverflow = null;
+    this.listEl = null;
+    this.bottomOverflow = null;
+    this.statusEl = null;
+    this.fallbackEl = null;
+    this.previewEl = null;
+    this.previewTextEl = null;
+    this.previewTimeEl = null;
+
+    this.messages = [];
+    this.activeId = null;
+    this.activeIndex = 0;
+    this.currentChatIndex = 0;
+    this.detectionError = false;
+    this._apiMessages = null;
+    this._routeVisible = true;
+    this._suppressHoverUntilMove = false;
+    this._seqRef = { nextSeq: 1 };
+
+    this._hoverTimer = null;
+    this._pressTimer = null;
+    this._mutationTimer = null;
+    this._scrollRaf = null;
+    this._highlightTimer = null;
+    this._highlightedEl = null;
+    this._observer = null;
+    this._themeObserver = null;
+    this._intersectionObserver = null;
+    this._visibleSet = new Set();
+
+    this._onScroll = this._onScroll.bind(this);
+    this._onResize = this._onResize.bind(this);
+    this._onThemeChange = this._onThemeChange.bind(this);
+    this._onOutsidePointer = this._onOutsidePointer.bind(this);
+    this._onPointerMove = this._onPointerMove.bind(this);
+  }
+
+  mount() {
+    if (!this.doc || this.host) return;
+
+    this._ensureHighlightStyle();
+
+    this.doc.getElementById('ext-claude-nav-rail')?.remove();
+    const host = this.doc.createElement('div');
+    host.id = 'ext-claude-nav-rail';
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    const style = this.doc.createElement('style');
+    style.textContent = RAIL_STYLES;
+    shadow.appendChild(style);
+
+    const root = this.doc.createElement('nav');
+    root.className = 'ext-rail-root';
+    root.setAttribute('aria-label', 'User message navigation');
+    shadow.appendChild(root);
+
+    this.listEl = this.doc.createElement('ol');
+    this.listEl.className = 'ext-rail-list';
+    root.appendChild(this.listEl);
+
+    this.statusEl = this.doc.createElement('div');
+    this.statusEl.className = 'ext-rail-status';
+    root.appendChild(this.statusEl);
+
+    this.fallbackEl = this.doc.createElement('div');
+    this.fallbackEl.className = 'ext-rail-fallback';
+    this.fallbackEl.textContent = "Couldn't read this chat";
+    this.fallbackEl.hidden = true;
+    root.appendChild(this.fallbackEl);
+
+    this.previewEl = this.doc.createElement('div');
+    this.previewEl.className = 'ext-rail-preview';
+    this.previewEl.setAttribute('role', 'tooltip');
+    this.previewTextEl = this.doc.createElement('div');
+    this.previewTextEl.className = 'ext-rail-preview-text';
+    this.previewTimeEl = this.doc.createElement('div');
+    this.previewTimeEl.className = 'ext-rail-preview-time';
+    this.previewEl.appendChild(this.previewTextEl);
+    this.previewEl.appendChild(this.previewTimeEl);
+    root.appendChild(this.previewEl);
+
+    this.listEl.addEventListener('keydown', (e) => this._handleKeyDown(e));
+    root.addEventListener('wheel', (e) => this._handleWheel(e), { passive: false });
+
+    (this.doc.body || this.doc.documentElement)?.appendChild(host);
+
+    this.host = host;
+    this.shadow = shadow;
+    this.root = root;
+
+    this._syncTheme();
+    this._onResize();
+    this._bindObservers();
+    this.refresh();
+  }
+
+  destroy() {
+    clearTimeout(this._hoverTimer);
+    clearTimeout(this._pressTimer);
+    clearTimeout(this._mutationTimer);
+    clearTimeout(this._highlightTimer);
+    if (this._scrollRaf && this.win?.cancelAnimationFrame) {
+      this.win.cancelAnimationFrame(this._scrollRaf);
+    }
+    this._observer?.disconnect();
+    this._themeObserver?.disconnect();
+    this._intersectionObserver?.disconnect();
+    this.win?.removeEventListener('scroll', this._onScroll, true);
+    this.win?.removeEventListener('resize', this._onResize);
+    this.doc?.removeEventListener('pointerdown', this._onOutsidePointer, true);
+    this.doc?.removeEventListener('pointermove', this._onPointerMove, true);
+    this.host?.remove();
+    this.host = null;
+  }
+
+  _ensureHighlightStyle() {
+    if (!this.doc || this.doc.getElementById('ext-claude-nav-rail-page-style')) return;
+    const style = this.doc.createElement('style');
+    style.id = 'ext-claude-nav-rail-page-style';
+    style.textContent = RAIL_TARGET_HIGHLIGHT_CSS;
+    (this.doc.head || this.doc.documentElement)?.appendChild(style);
+  }
+
+  _bindObservers() {
+    if (this.win) {
+      this.win.addEventListener('scroll', this._onScroll, { passive: true, capture: true });
+      this.win.addEventListener('resize', this._onResize, { passive: true });
+      this.win.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', this._onThemeChange);
+    }
+    this.doc?.addEventListener('pointerdown', this._onOutsidePointer, true);
+    this.doc?.addEventListener('pointermove', this._onPointerMove, true);
+
+    if (typeof MutationObserver !== 'undefined' && (this.doc.body || this.doc.documentElement)) {
+      this._observer = new MutationObserver((records) => {
+        if (records.every((r) => this.host && (r.target === this.host || this.host.contains(r.target)))) {
+          return;
+        }
+        clearTimeout(this._mutationTimer);
+        this._mutationTimer = setTimeout(() => this.refresh(), MUTATION_DEBOUNCE_MS);
+      });
+      this._observer.observe(this.doc.body || this.doc.documentElement, { childList: true, subtree: true });
+
+      this._themeObserver = new MutationObserver(this._onThemeChange);
+      if (this.doc.documentElement) {
+        this._themeObserver.observe(this.doc.documentElement, {
+          attributes: true,
+          attributeFilter: ['class', 'data-theme', 'data-mode', 'style']
+        });
+      }
+      if (this.doc.body) {
+        this._themeObserver.observe(this.doc.body, {
+          attributes: true,
+          attributeFilter: ['class', 'data-theme', 'data-mode', 'style']
+        });
+      }
+    }
+
+    if (typeof IntersectionObserver !== 'undefined') {
+      this._intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) this._visibleSet.add(entry.target);
+            else this._visibleSet.delete(entry.target);
+          }
+          this._scheduleScrollUpdate();
+        },
+        { threshold: [0, 0.25] }
+      );
+    }
+  }
+
+  _onResize() {
+    if (!this.root || !this.win) return;
+    const narrow = Number(this.win.innerWidth || 1280) < NARROW_RAIL_BREAKPOINT;
+    this.root.classList.toggle('ext-rail-narrow', narrow);
+  }
+
+  _onThemeChange() {
+    this._syncTheme();
+  }
+
+  _isDarkTheme() {
+    const docEl = this.doc?.documentElement;
+    const body = this.doc?.body;
+    if (docEl?.classList?.contains('dark') || body?.classList?.contains('dark')) return true;
+    if (docEl?.classList?.contains('light') || body?.classList?.contains('light')) return false;
+
+    const attr = docEl?.getAttribute?.('data-theme') ||
+                 body?.getAttribute?.('data-theme') ||
+                 docEl?.getAttribute?.('data-mode') ||
+                 body?.getAttribute?.('data-mode');
+    if (attr === 'dark') return true;
+    if (attr === 'light') return false;
+
+    if (this.win?.getComputedStyle && body) {
+      try {
+        const bg = this.win.getComputedStyle(body)?.backgroundColor;
+        const m = String(bg || '').match(/\d+/g);
+        if (m && m.length >= 3) {
+          const lum = (0.299 * Number(m[0]) + 0.587 * Number(m[1]) + 0.114 * Number(m[2])) / 255;
+          const alpha = m.length >= 4 ? Number(m[3]) : 1;
+          if (alpha > 0.1) {
+            if (lum < 0.48) return true;
+            if (lum > 0.52) return false;
+          }
+        }
+      } catch (_) {}
+    }
+
+    return Boolean(this.win?.matchMedia?.('(prefers-color-scheme: dark)')?.matches);
+  }
+
+  _syncTheme() {
+    if (!this.root) return;
+    const dark = this._isDarkTheme();
+    this.root.classList.toggle('ext-rail-light', !dark);
+    this.root.classList.toggle('ext-rail-dark', dark);
+    try {
+      if (this.win?.getComputedStyle && this.doc) {
+        const msgEl = this.doc.querySelector?.('[data-testid="user-message"], [data-message-author-role="user"], user-query, .font-claude-response, main, body');
+        const col = msgEl ? this.win.getComputedStyle(msgEl)?.color : null;
+        if (col && col !== 'rgba(0, 0, 0, 0)' && col !== 'transparent') {
+          this.root.style.setProperty('--ext-rail-text', col);
+          this.root.style.setProperty('--ext-rail-accent', col);
+        }
+      }
+    } catch (_) {}
+  }
+
+  _onPointerMove() {
+    if (this._suppressHoverUntilMove) {
+      this._suppressHoverUntilMove = false;
+    }
+  }
+
+  _onOutsidePointer(e) {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    if (path.includes(this.host)) return;
+
+    if (this.previewEl?.classList.contains('ext-rail-preview-open')) {
+      this._hidePreview();
+    }
+    if (this.messages.length > 0 && this.activeIndex !== this.currentChatIndex) {
+      this.activeIndex = this.currentChatIndex;
+      this.activeId = this.messages[this.currentChatIndex]?.id || null;
+      this._render();
+    }
+  }
+
+  setVisible(visible) {
+    this._routeVisible = Boolean(visible);
+    if (this.host) {
+      this.host.style.display = this._routeVisible ? '' : 'none';
+    }
+  }
+
+  /**
+   * Feeds the complete authoritative user-message list (API + unsaved live turns)
+   * so Message X of Y stays accurate even when older messages are unmounted from DOM.
+   * @param {Array<{ id?: string, text?: string }>} apiMessages
+   */
+  setAuthoritativeMessages(apiMessages) {
+    this._apiMessages = Array.isArray(apiMessages) && apiMessages.length > 0 ? apiMessages : null;
+    this.refresh();
+  }
+
+  /**
+   * Positions the rail on the rightmost edge so it never overlaps the left sidebar or chat content.
+   */
+  _updatePosition() {
+    if (!this.host) return;
+    this.host.style.left = 'auto';
+    this.host.style.right = '16px';
+  }
+
+  /**
+   * Re-detects user messages in DOM, merges with authoritative API list if available,
+   * preserves stable IDs, and re-renders the 5-line window.
+   */
+  refresh() {
+    const result = this.detector(this.doc);
+    const domMessages = result.ok ? result.messages : [];
+    const apiList = this._apiMessages;
+
+    let mergedInput = domMessages;
+    if (Array.isArray(apiList) && apiList.length > 0 && apiList.length >= domMessages.length) {
+      const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const usedDom = new Set();
+      // 3-tier match: exact normalized text -> 30-char prefix -> tail-aligned fallback
+      const matchedEls = new Array(apiList.length).fill(null);
+      let domCursor = domMessages.length - 1;
+      for (let i = apiList.length - 1; i >= 0 && domCursor >= 0; i--) {
+        const apiText = norm(apiList[i].text);
+        const apiPrefix = apiText.slice(0, 30);
+        for (let j = domCursor; j >= 0; j--) {
+          if (usedDom.has(j)) continue;
+          const domText = norm(domMessages[j].text);
+          if (!apiText || domText === apiText || (apiPrefix.length >= 8 && domText.startsWith(apiPrefix))) {
+            matchedEls[i] = domMessages[j];
+            usedDom.add(j);
+            domCursor = j - 1;
+            break;
+          }
+        }
+      }
+      // Tail-aligned fallback for any remaining DOM elements not matched by text
+      let tailDom = domMessages.length - 1;
+      for (let i = apiList.length - 1; i >= 0 && tailDom >= 0; i--) {
+        if (matchedEls[i]) continue;
+        while (tailDom >= 0 && usedDom.has(tailDom)) tailDom--;
+        if (tailDom >= 0) {
+          matchedEls[i] = domMessages[tailDom];
+          usedDom.add(tailDom);
+          tailDom--;
+        }
+      }
+      mergedInput = apiList.map((m, i) => {
+        const domHit = matchedEls[i];
+        const fmt = formatRailPreview(m.text, domHit?.element || null);
+        return {
+          keyHint: m.id || domHit?.keyHint || null,
+          text: m.text || domHit?.text || '',
+          label: fmt.label,
+          preview40: fmt.preview40,
+          timestamp: domHit?.timestamp || null,
+          element: domHit?.element || null
+        };
+      });
+    }
+
+    if ((!result.ok && !apiList) || mergedInput.length === 0) {
+      this.detectionError = !result.ok || mergedInput.length === 0;
+      this.messages = [];
+      this.activeId = null;
+      this.activeIndex = 0;
+      this._render();
+      return;
+    }
+
+    this.detectionError = false;
+    const reconciled = reconcileRailMessages(this.messages, mergedInput, this.activeId, this._seqRef);
+    this.messages = reconciled.messages;
+    this.activeId = reconciled.activeId;
+    this.activeIndex = reconciled.activeIndex;
+
+    if (this._intersectionObserver) {
+      this._intersectionObserver.disconnect();
+      this._visibleSet.clear();
+      for (const msg of this.messages) {
+        if (msg.element) this._intersectionObserver.observe(msg.element);
+      }
+    }
+
+    this._updatePosition();
+    this._updateActiveFromScroll();
+    this._render();
+  }
+
+  _onScroll() {
+    this._scheduleScrollUpdate();
+  }
+
+  _scheduleScrollUpdate() {
+    if (this._scrollRaf || this.messages.length === 0) return;
+    const raf = this.win?.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+    this._scrollRaf = raf(() => {
+      this._scrollRaf = null;
+      const changed = this._updateActiveFromScroll();
+      if (changed) this._render();
+    });
+  }
+
+  /**
+   * Picks the message nearest the top of the viewport using cached element refs
+   * (zero DOM re-querying during scroll).
+   * @returns {boolean} True if activeIndex changed
+   */
+  _handleWheel(e) {
+    if (this.messages.length <= 1) return;
+    if (Math.abs(e.deltaY) < 4) return;
+    e.preventDefault();
+    const dir = e.deltaY > 0 ? 1 : -1;
+    const next = Math.max(0, Math.min(this.messages.length - 1, this.activeIndex + dir));
+    if (next !== this.activeIndex) {
+      this._lastNavDir = dir;
+      this.activeIndex = next;
+      this.activeId = this.messages[next].id;
+      this._render();
+    }
+  }
+
+  _updateActiveFromScroll() {
+    if (this.messages.length === 0) return false;
+    const vh = this.win?.innerHeight || 800;
+    const scroller = this._findScrollContainer();
+    const nearBottom = scroller && (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80);
+
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    let lastAboveIdx = -1;
+
+    for (let i = 0; i < this.messages.length; i++) {
+      const el = this.messages[i].element;
+      if (!el || el.isConnected === false || typeof el.getBoundingClientRect !== 'function') continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top < vh) {
+        lastAboveIdx = i;
+      }
+      if (rect.bottom <= 24 || rect.top >= vh) continue;
+      const anchorY = nearBottom ? vh * 0.75 : 120;
+      const dist = Math.abs(rect.top - anchorY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx === -1) {
+      bestIdx = nearBottom ? this.messages.length - 1 : (lastAboveIdx !== -1 ? lastAboveIdx : this.messages.length - 1);
+    }
+
+    if (bestIdx !== -1) {
+      this.currentChatIndex = bestIdx;
+      if (bestIdx !== this.activeIndex) {
+        this.activeIndex = bestIdx;
+        this.activeId = this.messages[bestIdx].id;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _prefersReducedMotion() {
+    return Boolean(this.win?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  }
+
+  _findScrollContainer() {
+    const firstEl = this.messages.find((m) => m.element && m.element.isConnected !== false)?.element
+      || this.doc?.querySelector?.('[data-testid="user-message"], [data-message-author-role="user"], user-query, .font-claude-response, main');
+    let cur = firstEl?.parentElement || firstEl;
+    while (cur && cur !== this.doc.body && cur !== this.doc.documentElement) {
+      if (this.win?.getComputedStyle) {
+        const oy = this.win.getComputedStyle(cur)?.overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && cur.scrollHeight > cur.clientHeight) {
+          return cur;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return this.doc.scrollingElement || this.doc.documentElement;
+  }
+
+  /**
+   * Scrolls to the target message (scrolling unmounted long chats proportionally first)
+   * and highlights it for ~1s.
+   * @param {number} index 0-based index
+   */
+  async jumpToIndex(index) {
+    const msg = this.messages[index];
+    if (!msg) return;
+
+    this.activeIndex = index;
+    this.currentChatIndex = index;
+    this.activeId = msg.id;
+    this._render();
+
+    const behavior = this._prefersReducedMotion() ? 'auto' : 'smooth';
+    let targetEl = msg.element;
+
+    if (!targetEl || targetEl.isConnected === false) {
+      const scroller = this._findScrollContainer();
+      if (scroller && this.messages.length > 1) {
+        const ratio = index / (this.messages.length - 1);
+        const top = Math.round(ratio * Math.max(0, scroller.scrollHeight - scroller.clientHeight));
+        scroller.scrollTo?.({ top, behavior });
+        await new Promise((r) => setTimeout(r, 120));
+        this.refresh();
+        targetEl = this.messages[index]?.element;
+      }
+    }
+
+    if (targetEl && targetEl.isConnected !== false && typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior, block: 'center' });
+      this._highlightTarget(targetEl);
+    }
+  }
+
+  _highlightTarget(el) {
+    if (!el?.classList) return;
+    clearTimeout(this._highlightTimer);
+    if (this._highlightedEl && this._highlightedEl !== el) {
+      this._highlightedEl.classList.remove('ext-rail-target-highlight');
+    }
+    el.classList.remove('ext-rail-target-highlight');
+    void el.offsetWidth;
+    el.classList.add('ext-rail-target-highlight');
+    this._highlightedEl = el;
+    this._highlightTimer = setTimeout(() => {
+      el.classList.remove('ext-rail-target-highlight');
+      if (this._highlightedEl === el) this._highlightedEl = null;
+    }, HIGHLIGHT_MS);
+  }
+
+  _showPreview(msg, itemEl) {
+    if (!this.previewEl || !msg) return;
+    this.previewTextEl.textContent = msg.preview40;
+    this.previewTimeEl.textContent = msg.timestamp || `Message ${msg.index}`;
+    this.previewTimeEl.hidden = false;
+    if (itemEl && typeof itemEl.offsetTop === 'number') {
+      this.previewEl.style.top = `${itemEl.offsetTop}px`;
+    }
+    this.previewEl.classList.add('ext-rail-preview-open');
+  }
+
+  _hidePreview() {
+    clearTimeout(this._hoverTimer);
+    clearTimeout(this._pressTimer);
+    this.previewEl?.classList.remove('ext-rail-preview-open');
+  }
+
+  _handleKeyDown(e) {
+    if (this.messages.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = Math.min(this.messages.length - 1, this.activeIndex + 1);
+      this.activeIndex = next;
+      this.activeId = this.messages[next].id;
+      this._render();
+      this._focusButtonForIndex(next);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prev = Math.max(0, this.activeIndex - 1);
+      this.activeIndex = prev;
+      this.activeId = this.messages[prev].id;
+      this._render();
+      this._focusButtonForIndex(prev);
+    } else if (e.key === 'Enter') {
+      const targetIdx = Number(e.target?.dataset?.railIndex);
+      const idx = Number.isInteger(targetIdx) ? targetIdx : this.activeIndex;
+      e.preventDefault();
+      this.jumpToIndex(idx);
+    } else if (e.key === 'Escape') {
+      this._hidePreview();
+    }
+  }
+
+  _focusButtonForIndex(idx) {
+    const btn = this.listEl?.querySelector?.(`[data-rail-index="${idx}"]`);
+    btn?.focus?.();
+  }
+
+  _render() {
+    if (!this.root) return;
+
+    if (this.detectionError || this.messages.length === 0) {
+      this.listEl.textContent = '';
+      this.statusEl.hidden = true;
+      this.fallbackEl.hidden = false;
+      this._hidePreview();
+      return;
+    }
+
+    this.fallbackEl.hidden = true;
+    this.statusEl.hidden = false;
+
+    const win = computeRailWindow(this.messages.length, this.activeIndex, RAIL_WINDOW_SIZE);
+
+    if (this._lastWinStart !== undefined && this._lastWinStart !== win.start) {
+      const animClass = win.start > this._lastWinStart ? 'ext-rail-anim-down' : 'ext-rail-anim-up';
+      this.listEl.classList.remove('ext-rail-anim-down', 'ext-rail-anim-up');
+      void this.listEl.offsetWidth;
+      this.listEl.classList.add(animClass);
+    }
+    this._lastWinStart = win.start;
+
+    this.listEl.textContent = '';
+    for (let i = win.start; i < win.end; i++) {
+      const msg = this.messages[i];
+      const isActive = i === this.activeIndex;
+      const isCurrentChat = i === this.currentChatIndex;
+
+      const li = this.doc.createElement('li');
+      li.className = 'ext-rail-item';
+
+      const btn = this.doc.createElement('button');
+      btn.type = 'button';
+      btn.className = `ext-rail-btn${isActive ? ' ext-rail-active' : ''}${isCurrentChat ? ' ext-rail-current' : ''}`;
+      btn.dataset.railIndex = String(i);
+      btn.setAttribute('aria-label', `Message ${msg.index}: ${msg.label}`);
+      if (isActive) btn.setAttribute('aria-current', 'true');
+
+      const bar = this.doc.createElement('span');
+      bar.className = 'ext-rail-bar';
+      bar.setAttribute('aria-hidden', 'true');
+
+      btn.appendChild(bar);
+
+      btn.addEventListener('click', () => {
+        this._suppressHoverUntilMove = true;
+        this._hidePreview();
+        this.jumpToIndex(i);
+      });
+
+      btn.addEventListener('mouseenter', () => {
+        if (this._suppressHoverUntilMove) return;
+        clearTimeout(this._hoverTimer);
+        this._hoverTimer = setTimeout(() => this._showPreview(msg, li), HOVER_DELAY_MS);
+      });
+      btn.addEventListener('mouseleave', () => this._hidePreview());
+      btn.addEventListener('focus', () => {
+        clearTimeout(this._hoverTimer);
+        this._hoverTimer = setTimeout(() => this._showPreview(msg, li), HOVER_DELAY_MS);
+      });
+      btn.addEventListener('blur', () => this._hidePreview());
+
+      // Touch support: long-press shows preview without blocking tap-to-jump
+      btn.addEventListener('pointerdown', (e) => {
+        if (e.pointerType !== 'touch') return;
+        clearTimeout(this._pressTimer);
+        this._pressTimer = setTimeout(() => this._showPreview(msg, li), LONG_PRESS_MS);
+      });
+      btn.addEventListener('pointerup', () => clearTimeout(this._pressTimer));
+      btn.addEventListener('pointercancel', () => clearTimeout(this._pressTimer));
+
+      li.appendChild(btn);
+      this.listEl.appendChild(li);
+    }
+
+    const activeNum = this.messages[this.activeIndex]?.index || 1;
+    this.statusEl.textContent = `${activeNum} of ${this.messages.length}`;
+  }
+}
+
+
   // --- src/providers/claude/dom-block-parser.js ---
   /**
  * Context Monitor - DOM Block Parser
@@ -6471,6 +7707,159 @@ class ClaudeMessageParser {
 }
 
 
+  // --- src/providers/claude/claude-adapter.js ---
+  /**
+ * Claude Platform Adapter (Phase 1)
+ *
+ * Implements the unified platform adapter interface for claude.ai:
+ * - getMessages()
+ * - getUsage()
+ * - getTheme()
+ * - observe(callback)
+ *
+ * All Claude selectors live in claude-user-detector.js / providers.js.
+ * Never invents numbers when data is unavailable (returns null).
+ */
+
+
+
+class ClaudeAdapter {
+  constructor(options = {}) {
+    this.doc = options.document || (typeof document !== 'undefined' ? document : null);
+    this.win = options.window || (typeof window !== 'undefined' ? window : null);
+    this._getViewState = options.getViewState || (() => null);
+  }
+
+  /**
+   * Returns user messages in order with stable id, 1-based index, preview, and timestamp.
+   * @returns {{ ok: boolean, messages: Array<Object>, error?: string }}
+   */
+  getMessages() {
+    try {
+      const res = detectClaudeUserMessages(this.doc);
+      if (!res.ok) return { ok: false, messages: [], error: res.error };
+      return {
+        ok: true,
+        messages: res.messages.map((m, i) => ({
+          id: m.keyHint || `claude-user-${i + 1}`,
+          index: i + 1,
+          preview: m.label,
+          preview40: m.preview40,
+          timestamp: m.timestamp || null,
+          element: m.element
+        }))
+      };
+    } catch (err) {
+      return { ok: false, messages: [], error: err?.message || 'Adapter error' };
+    }
+  }
+
+  /**
+   * Returns session/weekly limits and context breakdown (You, Claude & tools, System & memory)
+   * with raw token counts, or null for any value the platform does not expose.
+   */
+  getUsage() {
+    try {
+      const vm = this._getViewState();
+      if (!vm) {
+        return { ok: false, session: null, weekly: null, breakdown: null, contextLimit: null, usedTokens: null };
+      }
+
+      const limits = Array.isArray(vm.limits) ? vm.limits : [];
+      const findLimit = (pred) => limits.find(pred) || null;
+      const sessionRaw = findLimit((l) => l.id === '5h' || l.key === '5h' || l.key === 'session' || /5h|session/i.test(l.label || ''));
+      const weeklyRaw = findLimit((l) => l.key === 'weekly' || /weekly|7d/i.test(l.label || ''));
+
+      const normLimit = (l) => (l && typeof l.percent === 'number' && Number.isFinite(l.percent))
+        ? { percent: Math.round(l.percent), resetsAt: l.resetsAt || null, raw: l }
+        : null;
+
+      const stats = vm.stats || null;
+      const breakdown = stats ? {
+        you: typeof stats.user === 'number' ? stats.user : null,
+        assistant: typeof stats.assistant === 'number' ? stats.assistant : null,
+        system: typeof stats.hidden === 'number' ? stats.hidden : null
+      } : null;
+
+      return {
+        ok: true,
+        session: normLimit(sessionRaw),
+        weekly: normLimit(weeklyRaw),
+        breakdown,
+        usedTokens: typeof vm.usedTokens === 'number' ? vm.usedTokens : null,
+        contextLimit: typeof vm.contextLimit === 'number' ? vm.contextLimit : null,
+        updatedAt: Date.now()
+      };
+    } catch (_) {
+      return { ok: false, session: null, weekly: null, breakdown: null, contextLimit: null, usedTokens: null };
+    }
+  }
+
+  /**
+   * Reads Claude's current light or dark mode from the page, falling back to prefers-color-scheme.
+   * @returns {'light'|'dark'}
+   */
+  getTheme() {
+    const docEl = this.doc?.documentElement;
+    const body = this.doc?.body;
+    if (docEl?.classList?.contains('dark') || body?.classList?.contains('dark')) return 'dark';
+    if (docEl?.classList?.contains('light') || body?.classList?.contains('light')) return 'light';
+
+    const attr = docEl?.getAttribute?.('data-theme') ||
+                 body?.getAttribute?.('data-theme') ||
+                 docEl?.getAttribute?.('data-mode') ||
+                 body?.getAttribute?.('data-mode');
+    if (attr === 'dark' || attr === 'light') return attr;
+
+    if (this.win?.getComputedStyle && body) {
+      try {
+        const bg = this.win.getComputedStyle(body)?.backgroundColor;
+        const m = String(bg || '').match(/\d+/g);
+        if (m && m.length >= 3) {
+          const lum = (0.299 * Number(m[0]) + 0.587 * Number(m[1]) + 0.114 * Number(m[2])) / 255;
+          const alpha = m.length >= 4 ? Number(m[3]) : 1;
+          if (alpha > 0.1) {
+            if (lum < 0.48) return 'dark';
+            if (lum > 0.52) return 'light';
+          }
+        }
+      } catch (_) {}
+    }
+
+    return this.win?.matchMedia?.('(prefers-color-scheme: dark)')?.matches ? 'dark' : 'light';
+  }
+
+  /**
+   * Debounced MutationObserver reporting conversation/theme changes.
+   * @param {() => void} callback
+   * @param {number} [debounceMs=250]
+   * @returns {{ disconnect: () => void }}
+   */
+  observe(callback, debounceMs = 250) {
+    if (typeof MutationObserver === 'undefined' || !this.doc) {
+      return { disconnect: () => {} };
+    }
+    let timer = null;
+    const obs = new MutationObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        try { callback(); } catch (_) {}
+      }, debounceMs);
+    });
+    const target = this.doc.body || this.doc.documentElement;
+    if (target) {
+      obs.observe(target, { childList: true, subtree: true });
+    }
+    return {
+      disconnect: () => {
+        clearTimeout(timer);
+        obs.disconnect();
+      }
+    };
+  }
+}
+
+
   // --- src/ui/shared/formatters.js ---
   /**
  * Context Monitor - Pure UI Formatters & Thresholds
@@ -6657,7 +8046,7 @@ function formatReset(resetsAt, now = Date.now(), options = {}) {
     if (options.withExact) {
       const dObj = new Date(ts);
       const isToday = dObj.toDateString() === new Date(now).toDateString();
-      const timeStr = dObj.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      const timeStr = dObj.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
       const exactStr = isToday ? timeStr : `${dObj.toLocaleDateString([], { weekday: 'short' })} ${timeStr}`;
       return `${countdownStr} (${exactStr})`;
     }
@@ -6677,7 +8066,7 @@ function formatReset(resetsAt, now = Date.now(), options = {}) {
     return `resets in ${d}d ${hr}h`;
   }
   const d = new Date(ts);
-  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
   return `resets ${timeStr}`;
 }
 
@@ -6697,6 +8086,44 @@ function formatTokens(tokens, options = {}) {
     return `${prefix}${(Math.round(tokens / 100) / 10).toString().replace(/\.0$/, '')}K`;
   }
   return `${prefix}${(Math.round(tokens / 1e4) / 100).toString().replace(/\.0$/, '')}M`;
+}
+
+/**
+ * Pure usage state mapping for Phase 1 thresholds:
+ * - green: < 60%
+ * - amber: 60% to 85% (inclusive)
+ * - red: > 85%
+ * @param {number|null|undefined} percent
+ * @returns {'green'|'amber'|'red'|'unknown'}
+ */
+function usageState(percent) {
+  if (percent === null || percent === undefined || !Number.isFinite(percent)) {
+    return 'unknown';
+  }
+  if (percent < 60) return 'green';
+  if (percent <= 85) return 'amber';
+  return 'red';
+}
+
+/**
+ * Formats a reset timestamp in plain clock format ("resets 2:30 PM" or "resets Wed 9:30 AM").
+ * Returns null if missing or invalid.
+ * @param {string|number|null|undefined} resetsAt
+ * @param {number} [now=Date.now()]
+ * @returns {string|null}
+ */
+function formatClockReset(resetsAt, now = Date.now()) {
+  if (!resetsAt) return null;
+  const ts = typeof resetsAt === 'number' ? resetsAt : Date.parse(resetsAt);
+  if (!Number.isFinite(ts)) return null;
+  const d = new Date(ts);
+  const nowDate = new Date(now);
+  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
+  if (d.toDateString() === nowDate.toDateString()) {
+    return `resets ${timeStr}`;
+  }
+  const dayStr = d.toLocaleDateString([], { weekday: 'short' });
+  return `resets ${dayStr} ${timeStr}`;
 }
 
 
@@ -6905,41 +8332,109 @@ function download(parent, base, ext, text, type = 'text/plain') {
 }
 
 
+  // --- src/ui/shared/tokens.js ---
+  /**
+ * Design Tokens - Single Source of Truth for Colors, Typography, and Spacing
+ *
+ * Neutral palette (black/white base, grey scale surfaces, slate accent).
+ * All breakdown segment hues meet >= 3:1 contrast on both dark and light backgrounds.
+ * Usage state colors: green (< 60%), amber (60% - 85%), red (> 85%).
+ */
+
+const DESIGN_TOKENS = `
+  :host, .root, .glance-container {
+    --bg: #1F1F1E;
+    --surface: #2B2B29;
+    --surface-hover: #353533;
+    --glass: rgba(43, 43, 41, 0.96);
+    --border: rgba(255, 255, 255, 0.12);
+    --border-hover: rgba(255, 255, 255, 0.24);
+    --text: #ECECEB;
+    --muted: #A6A6A4;
+    --accent: #E5E5E3;
+    --on-accent: #1F1F1E;
+
+    --good: #22C55E;
+    --warn: #F59E0B;
+    --warn-text: #FBBF24;
+    --danger: #EF4444;
+
+    --track: rgba(255, 255, 255, 0.14);
+    --hover: rgba(255, 255, 255, 0.08);
+
+    /* Breakdown segments (>= 3:1 contrast on #0B0C0E and #FFFFFF) */
+    --s1: #60A5FA;
+    --s2: #2DD4BF;
+    --s3: #A78BFA;
+    --s4: #34D399;
+    --s5: #F472B6;
+    --s6: #FBBF24;
+    --s7: #22D3EE;
+    --s8: #94A3B8;
+
+    --shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+    --shadow-hover: 0 6px 20px rgba(0, 0, 0, 0.40);
+    --space: 8px;
+    --ui: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: var(--ui);
+    position: relative;
+    font: 400 12.5px/1.45 var(--ui);
+    color: var(--text);
+    color-scheme: dark;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+
+  :host(.light), .root.light, .glance-container.light {
+    --bg: #FFFFFF;
+    --surface: #F8FAFC;
+    --surface-hover: #F1F5F9;
+    --glass: rgba(248, 250, 252, 0.96);
+    --border: rgba(15, 23, 42, 0.14);
+    --border-hover: rgba(15, 23, 42, 0.28);
+    --text: #0F172A;
+    --muted: #475569;
+    --accent: #475569;
+    --on-accent: #FFFFFF;
+
+    --good: #15803D;
+    --warn: #B45309;
+    --warn-text: #92400E;
+    --danger: #B91C1C;
+
+    --track: rgba(15, 23, 42, 0.10);
+    --hover: rgba(15, 23, 42, 0.05);
+
+    /* Breakdown segments (>= 3:1 contrast on #FFFFFF) */
+    --s1: #2563EB;
+    --s2: #0F766E;
+    --s3: #6D28D9;
+    --s4: #047857;
+    --s5: #BE185D;
+    --s6: #B45309;
+    --s7: #0E7490;
+    --s8: #475569;
+
+    --shadow: 0 4px 16px rgba(15, 23, 42, 0.10);
+    --shadow-hover: 0 6px 20px rgba(15, 23, 42, 0.14);
+    color: var(--text);
+    color-scheme: light;
+  }
+`;
+
+
   // --- src/ui/shared/styles.js ---
   /**
  * Context Monitor - shared widget CSS (the STYLES string injected into each shadow root).
  * Moved out of overlay-ui.js so the side panel bundle reuses the same look.
  */
 
+
+
 const STYLES = `
   :host { all: initial; display: block; width: 100%; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  :host, .root, .glance-container {
-    --bg: #0F1117; --surface: #1E222B; --surface-hover: #272C37; --glass: rgba(30, 34, 43, .90);
-    --border: rgba(255, 255, 255, .18); --border-hover: rgba(255, 255, 255, .35);
-    --text: #FFFFFF; --muted: #D1D5DB;
-    --accent: #E07A5F; --good: #4ADE80; --warn: #FBBF24; --warn-text: #FDE047; --danger: #F87171;
-    --track: rgba(255, 255, 255, .15); --hover: rgba(255, 255, 255, .10);
-    --s1: #E07A5F; --s2: #60A5FA; --s3: #A78BFA; --s4: #34D399; --s5: #F472B6; --s6: #FBBF24; --s7: #22D3EE; --s8: #94A3B8;
-    --shadow: 0 4px 20px -2px rgba(0, 0, 0, .60), 0 0 0 1px rgba(255, 255, 255, .15);
-    --shadow-hover: 0 6px 24px -2px rgba(0, 0, 0, .75), 0 0 0 1px rgba(255, 255, 255, .25);
-    --on-accent: #0F1117;
-    --ui: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-    position: relative; font: 12.5px/1.45 var(--ui); color: var(--text); color-scheme: dark;
-    -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums;
-  }
-  :host(.light), .root.light, .glance-container.light {
-    --bg: #FFFFFF; --surface: #F8F9FA; --surface-hover: #F1F3F5; --glass: rgba(248, 249, 250, .94);
-    --border: rgba(0, 0, 0, .15); --border-hover: rgba(0, 0, 0, .30);
-    --text: #0F172A; --muted: #475569;
-    --accent: #C15F3C; --good: #059669; --warn: #D97706; --warn-text: #B45309; --danger: #DC2626;
-    --track: rgba(0, 0, 0, 0.08); --hover: rgba(0, 0, 0, 0.05);
-    --s1: #C15F3C; --s2: #2563EB; --s3: #7C3AED; --s4: #059669; --s5: #DB2777; --s6: #D97706; --s7: #0891B2; --s8: #64748B;
-    --shadow: 0 4px 16px -2px rgba(0, 0, 0, .08), 0 0 0 1px rgba(0, 0, 0, .08);
-    --shadow-hover: 0 6px 20px -2px rgba(0, 0, 0, .12), 0 0 0 1px rgba(0, 0, 0, .12);
-    --on-accent: #FFFFFF; color: var(--text); color-scheme: light;
-  }
+  ${DESIGN_TOKENS}
   button { all: unset; box-sizing: border-box; cursor: pointer; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
 
@@ -7122,33 +8617,53 @@ const STYLES = `
   .dev-view[hidden] { display: none; }
   .sec-title { font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
 
-  /* Strip Box (Usage Panel) - Opaque chat-box-style bar above input so scrolling text never overlaps */
+  /* Strip Box (Usage Panel) - Matches main chat page background cleanly with no gap */
   .strip-box {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between;
-    width: 100%; padding: 6px 12px;
-    background: var(--acm-composer-bg, var(--surface));
-    border: 1px solid var(--acm-composer-border, var(--border));
-    border-radius: 12px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
-    user-select: none; box-sizing: border-box; color: var(--text);
+    width: 100%; min-height: 40px; padding: 8px 14px 6px;
+    background: var(--acm-composer-bg, var(--bg));
+    border: none;
+    border-radius: 10px;
+    user-select: none; box-sizing: border-box; color: var(--acm-composer-text, var(--text));
     gap: 12px; position: relative; z-index: 30;
   }
-  .strip-box:hover {
-    background: var(--acm-composer-bg, var(--surface));
-    border-color: var(--acm-composer-border, var(--border));
+  .strip-weekly-wrap {
+    display: inline-flex; align-items: center; gap: 8px; margin-left: 12px;
+  }
+  .strip-main-row {
+    display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+    gap: 16px; width: 100%;
   }
 
-  /* Single straight line rows: Session | Weekly on left, Circle on right */
+  /* Two separate items (Session & Weekly) with clear spacing, never merged into one line */
   .strip-top {
-    display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0;
+    display: flex; align-items: center; gap: 16px; flex: 1; min-width: 0; flex-wrap: wrap;
   }
   .strip-rows {
-    display: flex; align-items: center; gap: 8px; min-width: 0;
+    display: flex; align-items: center; gap: 16px; min-width: 0; flex-wrap: wrap;
   }
   .strip-sep {
     color: var(--border); font-size: 11px; opacity: 0.6; margin: 0 4px; user-select: none;
   }
   .strip-divider { display: none; }
+
+  /* Breakdown row below Session & Weekly */
+  .strip-breakdown-row {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    font-size: 11px; color: var(--muted);
+  }
+  .strip-breakdown-item {
+    display: inline-flex; align-items: center; gap: 6px; position: relative; cursor: default;
+  }
+  .strip-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex: none;
+  }
+  .strip-dot.seg-user { background: var(--s1); }
+  .strip-dot.seg-asst { background: var(--s2); }
+  .strip-dot.seg-sys { background: var(--s3); }
+  .strip-fresh-note {
+    font-size: 11.5px; color: var(--muted); line-height: 1.4;
+  }
 
   /* Bottom row / right elements */
   .strip-bottom {
@@ -7158,77 +8673,72 @@ const STYLES = `
     display: flex; align-items: center; gap: 8px; position: relative;
   }
   .strip-bottom-right {
-    display: flex; align-items: center; gap: 6px; position: relative;
+    display: flex; align-items: center; gap: 8px; position: relative;
   }
   .ctx-model {
     font-size: 11px; color: var(--muted); font-weight: 500; margin-right: 2px; white-space: nowrap;
   }
 
-  /* Progress bars: slightly bigger (7px) + galaxy glow animated clean */
-  .u-row { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; white-space: nowrap; }
-  .u-row + .u-row::before {
-    content: '|'; color: var(--border); font-size: 11px; opacity: 0.6; margin-right: 6px; user-select: none;
+  /* Three-dot menu */
+  .ext-menu-wrap { position: relative; display: inline-flex; align-items: center; }
+  .ext-menu-trigger {
+    width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center;
+    color: var(--muted); font-size: 14px; line-height: 1;
   }
+  .ext-menu-trigger:hover, .ext-menu-trigger[aria-expanded="true"] {
+    background: var(--hover); color: var(--text);
+  }
+  .ext-menu {
+    position: absolute; bottom: calc(100% + 8px); right: 0; min-width: 176px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 4px; box-shadow: var(--shadow); z-index: 2147483100;
+  }
+  .ext-menu.flip-below {
+    bottom: auto;
+    top: calc(100% + 8px);
+  }
+  .ext-menu-item {
+    display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px;
+    border-radius: 6px; font-size: 12px; color: var(--text); text-align: left;
+  }
+  .ext-menu-item:hover, .ext-menu-item:focus-visible { background: var(--hover); }
+  .ext-menu-sep { height: 1px; background: var(--border); margin: 4px 0; }
+  .ext-menu-item.destructive { color: var(--danger); }
+
+  /* Progress bars: flat solid colors, 200ms ease transitions, no looping animations */
+  .u-row { display: inline-flex; align-items: center; gap: 8px; font-size: 11.5px; white-space: nowrap; position: relative; }
   .u-label {
-    display: inline-flex; align-items: center; justify-content: center;
-    font-family: var(--mono); font-weight: 700; font-size: 10px;
-    letter-spacing: 0.02em; padding: 1px 5px; border-radius: 4px;
-    color: var(--text); background: var(--track); border: 1px solid var(--border);
-    flex: none;
+    font-weight: 600; font-size: 11px; color: var(--acm-composer-text, var(--text)); flex: none;
   }
   .u-bar-track {
-    width: 72px; height: 7px; border-radius: 4px; background: var(--track);
-    overflow: hidden; flex: none; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.2);
+    width: 68px; height: 6px; border-radius: 3px; background: var(--track);
+    overflow: hidden; flex: none;
   }
   .u-bar-fill {
-    height: 100%; border-radius: 4px; transition: width .35s ease;
-    background-size: 200% 100%;
-    animation: acm-galaxy-glow 3.5s linear infinite;
-  }
-  @keyframes acm-galaxy-glow {
-    0% { background-position: 0% 50%; }
-    50% { background-position: 100% 50%; }
-    100% { background-position: 0% 50%; }
+    height: 100%; border-radius: 3px;
+    transition: width 200ms ease, background-color 200ms ease;
   }
   .u-bar-fill.solid-ok,
-  .u-bar-fill.galaxy-ok {
-    background-image: linear-gradient(90deg, #6366f1 0%, #8b5cf6 25%, #d946ef 50%, #06b6d4 75%, #6366f1 100%);
-    box-shadow: 0 0 8px rgba(139, 92, 246, 0.5), 0 0 2px rgba(99, 102, 241, 0.6);
-  }
+  .u-bar-fill.galaxy-ok { background: var(--good); }
   .u-bar-fill.solid-warn,
-  .u-bar-fill.galaxy-warn {
-    background-image: linear-gradient(90deg, #f59e0b 0%, #f97316 30%, #ec4899 65%, #f59e0b 100%);
-    box-shadow: 0 0 8px rgba(245, 158, 11, 0.5);
-  }
+  .u-bar-fill.galaxy-warn { background: var(--warn); }
   .u-bar-fill.solid-danger,
-  .u-bar-fill.galaxy-danger {
-    background-image: linear-gradient(90deg, #ef4444 0%, #f43f5e 30%, #a855f7 65%, #ef4444 100%);
-    box-shadow: 0 0 8px rgba(239, 68, 68, 0.55);
-  }
-  .u-bar-fill.hatched-ok {
-    background: repeating-linear-gradient(45deg, #6366f1, #6366f1 3px, transparent 3px, transparent 6px);
-    background-color: rgba(99, 102, 241, 0.25);
-  }
-  .u-bar-fill.hatched-warn {
-    background: repeating-linear-gradient(45deg, #f59e0b, #f59e0b 3px, transparent 3px, transparent 6px);
-    background-color: rgba(245, 158, 11, 0.25);
-  }
-  .u-bar-fill.hatched-danger {
-    background: repeating-linear-gradient(45deg, #ef4444, #ef4444 3px, transparent 3px, transparent 6px);
-    background-color: rgba(239, 68, 68, 0.25);
-  }
-  .u-bar-fill.neutral { background: var(--muted); opacity: .4; animation: none; box-shadow: none; }
-  .u-pct { font-family: var(--mono); font-weight: 600; font-size: 11px; }
+  .u-bar-fill.galaxy-danger { background: var(--danger); }
+  .u-bar-fill.hatched-ok { background: var(--good); opacity: 0.75; }
+  .u-bar-fill.hatched-warn { background: var(--warn); opacity: 0.75; }
+  .u-bar-fill.hatched-danger { background: var(--danger); opacity: 0.75; }
+  .u-bar-fill.neutral { background: var(--muted); opacity: .4; }
+  .u-pct { font-weight: 600; font-size: 11.5px; font-variant-numeric: tabular-nums; transition: color 200ms ease; }
   .u-pct.ok { color: var(--good); }
   .u-pct.warn { color: var(--warn-text); }
   .u-pct.danger { color: var(--danger); }
   .u-pct.neutral { color: var(--muted); }
-  .u-reset { font-family: var(--mono); color: var(--muted); font-size: 10.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .u-exact { font-family: var(--mono); color: var(--muted); font-size: 10.5px; opacity: 0.85; margin-left: 2px; }
-  .u-note { color: var(--muted); font-size: 10.5px; }
+  .u-reset { color: var(--acm-composer-text, var(--text)); opacity: 0.8; font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .u-exact { color: var(--acm-composer-text, var(--text)); opacity: 0.8; font-size: 11px; margin-left: 2px; }
+  .u-note { color: var(--acm-composer-text, var(--text)); opacity: 0.8; font-size: 11px; }
 
   /* Context circle and msgs left */
-  .ctx-msgs { font-family: var(--mono); font-size: 11px; color: var(--muted); font-weight: 500; white-space: nowrap; }
+  .ctx-msgs { font-family: var(--mono); font-size: 11px; color: var(--acm-composer-text, var(--text)); opacity: 0.85; font-weight: 500; white-space: nowrap; }
   .ctx-row { display: flex; align-items: center; gap: 6px; color: var(--text); }
   .ctx-ring-wrap { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
   .ctx-ring-btn { display: inline-flex; align-items: center; cursor: pointer; border-radius: 50%; padding: 0; }
@@ -7339,6 +8849,47 @@ const STYLES = `
     bottom: auto;
     top: calc(100% + 8px);
   }
+
+  /* Side Panel Phase 1: Header, Default Ring View, Breakdown View */
+  .sp-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; border-bottom: 1px solid var(--border); gap: 8px;
+  }
+  .sp-header-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .sp-header-title { font-size: 14px; font-weight: 600; color: var(--text); }
+  .sp-header-actions { display: flex; align-items: center; gap: 4px; }
+  .sp-ring-view {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 32px 16px; gap: 16px; text-align: center;
+  }
+  .sp-ring-btn {
+    position: relative; width: 144px; height: 144px; border-radius: 50%;
+    display: grid; place-items: center; cursor: pointer;
+  }
+  .sp-ring-btn:hover { background: var(--hover); }
+  .sp-ring-svg { width: 144px; height: 144px; transform: rotate(-90deg); }
+  .sp-ring-track { fill: none; stroke: var(--track); stroke-width: 10; }
+  .sp-ring-arc {
+    fill: none; stroke-width: 10; stroke-linecap: round;
+    transition: stroke-dashoffset 200ms ease, stroke 200ms ease;
+  }
+  .sp-ring-arc.ok { stroke: var(--good); }
+  .sp-ring-arc.warn { stroke: var(--warn); }
+  .sp-ring-arc.danger { stroke: var(--danger); }
+  .sp-ring-center {
+    position: absolute; inset: 0; display: grid; place-items: center;
+    font-size: 28px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums;
+  }
+  .sp-ring-primary { font-size: 15px; font-weight: 600; color: var(--text); }
+  .sp-ring-secondary { font-size: 12px; color: var(--muted); }
+  .sp-breakdown-hero { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+  .sp-breakdown-pct { font-size: 28px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .sp-breakdown-left { font-size: 13px; color: var(--muted); }
+  .sp-breakdown-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+  .sp-breakdown-item { display: flex; align-items: center; justify-content: space-between; font-size: 12px; gap: 8px; }
+  .sp-breakdown-name { display: inline-flex; align-items: center; gap: 8px; color: var(--text); }
+  .sp-breakdown-val { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .sp-footer-updated { font-size: 11px; color: var(--muted); padding: 8px 16px; border-top: 1px solid var(--border); }
 
   .hide { display: none !important; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
@@ -7496,26 +9047,31 @@ class StripComponent {
       if (this.callbacks.onToggleDev) this.callbacks.onToggleDev(this.devOpen);
     });
 
-    // 2. Main Strip Box - single straight line floating below chat input
+    // 2. Main Strip Box - text & thin lines above chat input
     this.strip = h('div', 'strip-box', this.root);
     this.strip.setAttribute('role', 'region');
     this.strip.setAttribute('tabindex', '0');
     this.strip.setAttribute('aria-label', 'AI Chat Usage and Context Strip');
     this.strip.setAttribute('aria-expanded', 'false');
 
-    // Left Container: Session / 5h, separator, Weekly, or ChatGPT Usage button
-    this.stripLeft = h('div', 'strip-top', this.strip);
+    this.stripMainRow = h('div', 'strip-main-row', this.strip);
+
+    // Left Container: 1. Session -> 2. Messages Left -> (space) -> 3. Weekly Usage
+    this.stripLeft = h('div', 'strip-top', this.stripMainRow);
     this.stripTop = this.stripLeft; // Compatibility alias for tests & callers
     this.stripBottomLeft = this.stripLeft; // Compatibility alias
 
-    // Dedicated wrapper for usage bar rows so clearing rows never removes limitBtn/ctxMsgs
+    // 1. Session Usage wrapper
     this.usageRowsWrap = h('div', 'strip-rows', this.stripLeft);
+
+    // 2. Messages left
+    this.ctxMsgs = h('div', 'ctx-msgs hide', this.stripLeft);
+
+    // 3. Weekly Usage wrapper
+    this.weeklyWrap = h('div', 'strip-weekly-wrap hide', this.stripLeft);
 
     // Divider between top row and bottom row (kept hidden for compatibility)
     this.stripDivider = h('div', 'strip-divider hide', this.strip);
-
-    // Left elements: "~N msgs left" (Claude/Gemini) + "Usage" button (ChatGPT)
-    this.ctxMsgs = h('div', 'ctx-msgs hide', this.stripLeft);
 
     // ChatGPT Usage button & popover
     this.limitBtn = h('button', 'acm-limit-btn hide', this.stripLeft, 'Usage');
@@ -7527,12 +9083,16 @@ class StripComponent {
     this.limitBox.setAttribute('role', 'dialog');
     this.limitBox.setAttribute('aria-label', 'Usage details');
 
-    // Right Side: model name in Claude + context circle + percentage beside it (◔) 20%
-    this.stripRight = h('div', 'strip-bottom-right', this.strip);
+    // Right Side: 4. Context Circle (extreme right) + Three-dot menu
+    this.stripRight = h('div', 'strip-bottom-right', this.stripMainRow);
     this.stripBottom = this.strip; // Compatibility alias
     this.stripBottomRight = this.stripRight; // Compatibility alias
 
-    // Model name in Claude (shown before the context circle)
+    // Breakdown row (kept hidden in visible strip UI) + initial loading message
+    this.breakdownRow = h('div', 'strip-breakdown-row hide', this.strip);
+    this.freshNote = h('div', 'strip-fresh-note hide', this.strip, 'Chat with AI to calculate your usage...');
+
+    // Model name in Claude (hidden)
     this.ctxModel = h('span', 'ctx-model hide', this.stripRight);
 
     this.ctxRow = h('div', 'ctx-row', this.stripRight);
@@ -7576,6 +9136,55 @@ class StripComponent {
 
     // Percentage directly beside the circle
     this.ctxVal = h('span', 'ctx-pct', this.ctxRingWrap, '—');
+
+    // Three-dot menu (⋯) at far right with dynamic upward/downward placement
+    this.menuWrap = h('div', 'ext-menu-wrap', this.stripRight);
+    this.menuBtn = h('button', 'ext-menu-trigger', this.menuWrap, '⋯');
+    this.menuBtn.type = 'button';
+    this.menuBtn.setAttribute('aria-label', 'More actions');
+    this.menuBtn.setAttribute('aria-haspopup', 'menu');
+    this.menuBtn.setAttribute('aria-expanded', 'false');
+    this.menuEl = h('div', 'ext-menu hide', this.menuWrap);
+    this.menuEl.setAttribute('role', 'menu');
+    const menuItems = [
+      { label: '↻ Refresh', action: () => this.callbacks.onRefresh?.() },
+      { label: '↗ Export chat', action: () => this.callbacks.onExportClick?.() },
+      { sep: true },
+      { label: 'Hide strip', destructive: true, action: () => this.callbacks.onHideStrip?.() }
+    ];
+    for (const item of menuItems) {
+      if (item.sep) {
+        h('div', 'ext-menu-sep', this.menuEl);
+        continue;
+      }
+      const mi = h('button', `ext-menu-item${item.destructive ? ' destructive' : ''}`, this.menuEl, item.label);
+      mi.type = 'button';
+      mi.setAttribute('role', 'menuitem');
+      mi.addEventListener('click', (e) => {
+        e.stopPropagation();
+        show(this.menuEl, false);
+        this.menuBtn.setAttribute('aria-expanded', 'false');
+        this.menuBtn.focus();
+        item.action();
+      });
+    }
+    this.menuBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const open = this.menuEl.classList.contains('hide');
+      if (open && typeof this.menuBtn.getBoundingClientRect === 'function') {
+        const rect = this.menuBtn.getBoundingClientRect();
+        const vh = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
+        this.menuEl.classList.toggle('flip-below', rect.top < vh * 0.45);
+      }
+      show(this.menuEl, open);
+      this.menuBtn.setAttribute('aria-expanded', String(open));
+    });
+    this.menuBtn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        this.menuBtn.click();
+      }
+    });
 
     // Context breakdown popover on hover (~220px wide, anchored above circle)
     this.ctxPopover = h('div', 'acm-popover ctx-breakdown-popover hide', this.stripRight);
@@ -7655,14 +9264,26 @@ class StripComponent {
           this.ringBtn.setAttribute('aria-expanded', 'false');
         }
       }
+      if (this.menuEl && !this.menuEl.classList.contains('hide')) {
+        if (!inEl(this.menuEl) && !inEl(this.menuBtn)) {
+          show(this.menuEl, false);
+          this.menuBtn.setAttribute('aria-expanded', 'false');
+        }
+      }
     };
     this._popoverKeyHandler = (e) => {
       if (e.key === 'Escape') {
         this._ctxPinned = false;
         show(this.ctxPopover, false);
         show(this.limitBox, false);
+        const menuWasOpen = this.menuEl && !this.menuEl.classList.contains('hide');
+        if (this.menuEl) show(this.menuEl, false);
         this.ringBtn.setAttribute('aria-expanded', 'false');
         this.limitBtn.setAttribute('aria-expanded', 'false');
+        if (this.menuBtn) {
+          this.menuBtn.setAttribute('aria-expanded', 'false');
+          if (menuWasOpen) this.menuBtn.focus();
+        }
       }
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -7840,27 +9461,39 @@ class StripComponent {
     this.strip.style.display = '';
 
     const isChatGPT = data.provider === 'ChatGPT';
+    const isClaude = data.provider === 'Claude';
 
     // -------------------------------------------------------------------------
-    // 1. Render Top Row: 5h and Weekly limit bars (Claude & Gemini side-by-side)
+    // 1. Render Top Row: Session and Weekly limit bars (Claude & Gemini)
     // -------------------------------------------------------------------------
     this.usageRowsWrap.textContent = '';
+    if (this.weeklyWrap) this.weeklyWrap.textContent = '';
     this.dUsage.textContent = '';
     let hasUsageDetails = false;
     let primaryResetTs = null;
     let primaryResetEl = null;
 
+    const isFreshChat = (!ctx?.used || ctx.used === 0) && (!Array.isArray(data.messages) || data.messages.length === 0);
+
     // Filter rows: for ChatGPT, remove 5h and Weekly bars (rendered inside Usage popover)
-    const visibleRows = isChatGPT
+    const visibleRows = (isChatGPT || isFreshChat)
       ? []
       : rows;
 
+    let hasWeeklyInRight = false;
+    let hasSessionInLeft = false;
+
     for (const r of visibleRows) {
-      const uRow = h('div', 'u-row', this.usageRowsWrap);
+      const displayLabel = r.label === '5h' ? 'Session' : r.label;
+      const isWeeklyRight = (isClaude || data.provider === 'Gemini') && displayLabel?.toLowerCase().includes('weekly') && this.weeklyWrap;
+      const targetParent = isWeeklyRight ? this.weeklyWrap : this.usageRowsWrap;
+      if (isWeeklyRight) hasWeeklyInRight = true;
+      else hasSessionInLeft = true;
+
+      const uRow = h('div', 'u-row', targetParent);
       uRow.setAttribute('tabindex', '0');
 
-      // Label (e.g. "5h", "Weekly")
-      h('span', 'u-label', uRow, r.label);
+      h('span', 'u-label', uRow, displayLabel);
 
       if (r.state === 'unlimited') {
         const noteText = r.note || 'No limit · subject to safeguards';
@@ -7868,7 +9501,10 @@ class StripComponent {
         noteEl.style.color = 'var(--muted)';
       } else if (typeof r.percent === 'number' && Number.isFinite(r.percent)) {
         const pct = Math.round(r.percent);
-        const t = threshold(pct);
+        const stMap = usageState(pct);
+        const t = isClaude
+          ? { state: stMap === 'green' ? 'ok' : stMap === 'amber' ? 'warn' : 'danger', symbol: '' }
+          : threshold(pct);
         const isEst = r.source === 'estimated';
 
         // Flat solid progress bar
@@ -7882,13 +9518,15 @@ class StripComponent {
         const pctEl = h('span', `u-pct ${t.state}`, uRow, t.symbol ? `${pct}% ${t.symbol}` : `${pct}%`);
         if (isEst) pctEl.title = 'Estimated';
 
-        const isSessionRow = r.label?.toLowerCase().includes('5h') || r.label?.toLowerCase().includes('session');
+        const isSessionRow = displayLabel?.toLowerCase().includes('5h') || displayLabel?.toLowerCase().includes('session');
         const resetStr = r.resetsAt
-          ? (formatReset(r.resetsAt, Date.now(), { withSeconds: true, withExact: isSessionRow }) || formatReset(r.resetsAt) || '')
+          ? (isSessionRow
+              ? (formatReset(r.resetsAt, Date.now(), { withSeconds: true, withExact: true }) || formatReset(r.resetsAt) || '')
+              : (formatReset(r.resetsAt, Date.now(), { withSeconds: false }) || ''))
           : '';
         if (resetStr) {
           const rReset = h('span', 'u-reset', uRow, `· ${resetStr}`);
-          if (data.features?.countdown !== false) {
+          if (isSessionRow && data.features?.countdown !== false) {
             const rTs = typeof r.resetsAt === 'number' ? (r.resetsAt < 1e12 ? r.resetsAt * 1000 : r.resetsAt) : Date.parse(r.resetsAt);
             const curPrimaryTs = typeof primaryResetTs === 'number' ? (primaryResetTs < 1e12 ? primaryResetTs * 1000 : primaryResetTs) : (primaryResetTs ? Date.parse(primaryResetTs) : null);
             if (!primaryResetTs || (rTs && curPrimaryTs && rTs < curPrimaryTs)) {
@@ -7898,32 +9536,47 @@ class StripComponent {
           }
         }
 
+        uRow.title = `${displayLabel}: ${pct}% used${resetStr ? ` · ${resetStr}` : ''}`;
+
         // Gemini: remove heavy usage wording near usage tracker
         if (r.note && !(data.provider === 'Gemini' && r.note.toLowerCase().includes('heavy'))) {
           h('span', 'u-note', uRow, r.note);
         }
 
         const dRow = h('div', 'drawer-row usage-row', this.dUsage);
-        const tag = isEst ? '🟡 est.' : '🟢 measured';
-        const parts = [r.label, `${pct}%`, resetStr, tag].filter(Boolean);
+        const tag = isEst ? 'est.' : 'measured';
+        const parts = [displayLabel, `${pct}%`, resetStr, tag].filter(Boolean);
         setText(dRow, parts.join(' · '));
         hasUsageDetails = true;
       } else {
-        // Missing field -> show "N/A"
+        // Missing field -> show "Not available" on Claude or "N/A"
         const barTrack = h('div', 'u-bar-track', uRow);
         const barFill = h('div', 'u-bar-fill neutral', barTrack);
         barFill.style.width = '0%';
-        h('span', 'u-pct neutral', uRow, 'N/A');
+        h('span', 'u-pct neutral', uRow, isClaude ? 'Not available' : 'N/A');
         if (r.note && !(data.provider === 'Gemini' && r.note.toLowerCase().includes('heavy'))) {
           h('span', 'u-note', uRow, r.note);
         }
       }
     }
     show(this.dUsage, hasUsageDetails);
+    if (this.weeklyWrap) show(this.weeklyWrap, hasWeeklyInRight);
 
-    // Display left container (Usage button on ChatGPT, or 5h/Weekly bars on Claude/Gemini)
-    show(this.usageRowsWrap, !isChatGPT && visibleRows.length > 0);
-    show(this.stripTop, isChatGPT || visibleRows.length > 0);
+    // Breakdown percentages removed from visible strip UI (retained internally in stats/breakdown)
+    if (this.breakdownRow) {
+      this.breakdownRow.textContent = '';
+      show(this.breakdownRow, false);
+    }
+    if (this.freshNote) {
+      show(this.freshNote, isFreshChat);
+    }
+    if (this.ctxRow) {
+      show(this.ctxRow, !isFreshChat);
+    }
+
+    // Display left container (Usage button on ChatGPT, or Session/Weekly bars on Claude/Gemini)
+    show(this.usageRowsWrap, !isChatGPT && hasSessionInLeft);
+    show(this.stripTop, (isChatGPT && !isFreshChat) || hasSessionInLeft);
     show(this.stripDivider, !isChatGPT && visibleRows.length > 0);
 
     if (primaryResetTs && primaryResetEl && data.features?.countdown !== false) {
@@ -7934,11 +9587,14 @@ class StripComponent {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Render Left ("Limit" button for ChatGPT) & Right (Model + (◔) 20%)
+    // 2. Render Left ("Limit" button for ChatGPT) & Right (Context Circle)
     // -------------------------------------------------------------------------
     if (isChatGPT) {
-      show(this.limitBtn, true);
-      show(this.ctxMsgs, false); // Requirement 2: remove msg left in ChatGPT
+      show(this.limitBtn, !isFreshChat);
+      show(this.ctxMsgs, false);
+    } else if (isFreshChat) {
+      show(this.limitBtn, false);
+      show(this.ctxMsgs, false);
     } else {
       show(this.limitBtn, false);
       if (typeof data.msgsLeft === 'number' && Number.isFinite(data.msgsLeft)) {
@@ -8838,7 +10494,7 @@ function claudeAdapter(viewState = {}, _settings = {}) {
 
     if (session || limits.length === 0) {
       rows.push({
-        label: '5h',
+        label: 'Session',
         state: sessionState,
         percent: sessionPct,
         resetsAt: session?.resetsAt ? (typeof session.resetsAt === 'number' ? new Date(session.resetsAt).toISOString() : String(session.resetsAt)) : undefined,
@@ -8931,7 +10587,7 @@ function geminiAdapter(viewState = {}, _settings = {}) {
       : (session?.blocked ? 'danger' : 'ok');
 
     rows.push({
-      label: '5h',
+      label: 'Session',
       state: sessionState,
       percent: sessionPct,
       resetsAt: session?.resetsAt ? (typeof session.resetsAt === 'number' ? new Date(session.resetsAt).toISOString() : String(session.resetsAt)) : undefined,
@@ -9274,6 +10930,7 @@ class Widgets {
     this.cap = null;
     this.loaded = false;
     this.hidden = false;
+    this._routeVisible = true;
     this.drawerOpen = false; // Collapsed on first load
     this.devOpen = false;
     this.run = null;
@@ -9370,7 +11027,7 @@ class Widgets {
     document.getElementById('chatgpt-context-monitor-glance')?.remove();
     const host = document.createElement('div');
     host.id = 'chatgpt-context-monitor-glance';
-    host.style.cssText = 'display:flex;flex-direction:column;align-items:stretch;width:100%;position:relative;z-index:30;margin:0 0 8px;contain:layout style;';
+    host.style.cssText = 'display:flex;flex-direction:column;align-items:stretch;width:100%;position:relative;z-index:30;margin:0 0 -6px;contain:layout style;';
     const shadow = host.attachShadow({ mode: 'open' });
     h('style', null, shadow, STYLES + WIDGET_CSS);
 
@@ -9439,31 +11096,48 @@ class Widgets {
 
   _syncComposerTheme(anchor, input) {
     if (!this.glance?.host || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return;
-    const candidates = [
-      anchor,
-      anchor?.querySelector?.('fieldset, .text-input-field, .input-area, [data-testid="composer"], form > div'),
-      input?.parentElement,
-      input
+    const bgCandidates = [
+      document.querySelector?.('main'),
+      document.querySelector?.('[role="main"]'),
+      document.body,
+      document.documentElement,
+      anchor
     ].filter(Boolean);
 
+    const textCandidates = [
+      document.querySelector?.('[data-testid="user-message"]'),
+      document.querySelector?.('.font-claude-response'),
+      document.querySelector?.('main'),
+      input,
+      document.body
+    ].filter(Boolean);
+
+    const isOpaqueBg = (raw) => {
+      if (!raw || raw === 'transparent' || raw === 'rgba(0, 0, 0, 0)') return false;
+      const rgba = String(raw).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (rgba) return rgba[4] === undefined || Number(rgba[4]) > 0.15;
+      if (/\/\s*0(?:\.0+)?\s*\)/.test(String(raw))) return false;
+      return true;
+    };
+
     let bg = null;
-    let border = null;
-    for (const el of candidates) {
+    for (const el of bgCandidates) {
       try {
-        const cs = window.getComputedStyle(el);
-        const rawBg = cs?.backgroundColor;
-        const m = String(rawBg || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-        if (m) {
-          const a = m[4] !== undefined ? Number(m[4]) : 1;
-          if (a > 0.15) {
-            // Force opaque surface so scrolling chat text never bleeds through
-            bg = `rgb(${m[1]}, ${m[2]}, ${m[3]})`;
-            const bc = cs?.borderColor;
-            if (bc && bc !== 'rgba(0, 0, 0, 0)' && bc !== 'transparent' && Number(cs?.borderTopWidth?.replace('px', '') || 0) > 0) {
-              border = bc;
-            }
-            break;
-          }
+        const rawBg = window.getComputedStyle(el)?.backgroundColor;
+        if (isOpaqueBg(rawBg)) {
+          bg = rawBg;
+          break;
+        }
+      } catch (_) {}
+    }
+
+    let textCol = null;
+    for (const el of textCandidates) {
+      try {
+        const col = window.getComputedStyle(el)?.color;
+        if (col && col !== 'rgba(0, 0, 0, 0)' && col !== 'transparent') {
+          textCol = col;
+          break;
         }
       } catch (_) {}
     }
@@ -9471,8 +11145,10 @@ class Widgets {
     if (bg) this.glance.host.style.setProperty('--acm-composer-bg', bg);
     else this.glance.host.style.removeProperty('--acm-composer-bg');
 
-    if (border) this.glance.host.style.setProperty('--acm-composer-border', border);
-    else this.glance.host.style.removeProperty('--acm-composer-border');
+    this.glance.host.style.removeProperty('--acm-composer-border');
+
+    if (textCol) this.glance.host.style.setProperty('--acm-composer-text', textCol);
+    else this.glance.host.style.removeProperty('--acm-composer-text');
   }
 
   _findComposerAnchor(doc, input) {
@@ -9642,6 +11318,11 @@ class Widgets {
     this._render();
   }
 
+  setRouteVisible(visible) {
+    this._routeVisible = Boolean(visible);
+    if (this.glance) this._render();
+  }
+
   _render() {
     if (!this.glance) return;
     const s = this.settings;
@@ -9661,7 +11342,7 @@ class Widgets {
       if (this.cap.host.style.display !== capDisplay) this.cap.host.style.display = capDisplay;
     }
 
-    const glanceDisplay = s.widgets.context.enabled && this.loaded && !this.hidden ? '' : 'none';
+    const glanceDisplay = s.widgets.context.enabled && this.loaded && !this.hidden && this._routeVisible ? '' : 'none';
     if (this.glance.host.style.display !== glanceDisplay) this.glance.host.style.display = glanceDisplay;
 
     const ready = Boolean(this.vm) && this.vm.ready !== false;
@@ -9829,14 +11510,19 @@ class Widgets {
       if (!badge) {
         badge = document.createElement('span');
         badge.setAttribute('data-ctx-badge', '');
-        badge.style.cssText = 'flex:none;margin-left:6px;padding:0 5px;border:1px solid currentColor;border-radius:4px;font:600 10px/16px system-ui,sans-serif;opacity:.75;';
+        badge.style.cssText = 'flex:none;margin-left:6px;padding:0 5px;border:1.5px solid currentColor;border-radius:4px;font:700 10px/16px system-ui,sans-serif;opacity:1;';
         a.appendChild(badge);
       }
       const text = `${u.pct}%`;
       if (badge.textContent !== text) badge.textContent = text;
       badge.title = `Context ${text} full (Context Monitor)`;
-      const color = u.pct > 80 ? '#F87171' : u.pct >= 50 ? '#FBBF24' : '#10A37F';
-      if (badge.style.color !== color) badge.style.color = color;
+      const borderColor = u.pct > 80 ? '#F87171' : u.pct >= 50 ? '#FBBF24' : '#10A37F';
+      if (badge.style.borderColor !== borderColor) badge.style.borderColor = borderColor;
+      const textColor = this.glance?.host?.style?.getPropertyValue?.('--acm-composer-text') || 'inherit';
+      if (badge.style.color !== textColor) badge.style.color = textColor;
+      const activeId = typeof location !== 'undefined' ? chatIdFromHref(location.href) : null;
+      const isActiveRow = a.getAttribute('aria-current') === 'page' || (activeId && id === activeId) || Boolean(a.parentElement?.querySelector?.('button'));
+      badge.style.marginRight = isActiveRow ? '28px' : '0';
     }
   }
 
@@ -11752,6 +13438,16 @@ function addIntelligence(state, { conversationId, awaitingData, attachments, isL
 
 
 
+
+function isChatGPTChatRoute(url) {
+  try {
+    const path = new URL(String(url || ''), 'https://chatgpt.com').pathname;
+    return /^\/(?:$|c\/[^/]+|g\/[^/]+(?:\/c\/[^/]+)?|share\/[^/]+)/i.test(path);
+  } catch (_) {
+    return true;
+  }
+}
+
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const round1 = (n) => Math.round(n * 10) / 10;
 // Approximate size of ChatGPT's server-side system prompt (not readable from the client)
@@ -12138,6 +13834,12 @@ class ContentScriptCoordinator {
 
     // Mount the in-page widgets (Context and Capsule pills)
     this.overlayUI.mount();
+    this.navRail = new ClaudeNavRail({ selectors: ['[data-message-author-role="user"]'] });
+    this.navRail.mount();
+    this._syncRouteVisibility();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('popstate', () => this._syncRouteVisibility());
+    }
 
     // Start DOM observing
     this.domObserver = new ChatGPTDOMObserver({
@@ -12754,6 +14456,15 @@ class ContentScriptCoordinator {
       this.latestState = contextState;
 
       // 10. Update in-page floating HUD
+      if (!this._syncRouteVisibility()) return;
+      if (this.navRail) {
+        const userMsgs = effectiveMessages.filter(m => m.role === 'user').map((m, i) => ({
+          id: m.id,
+          index: i + 1,
+          text: m.text || ''
+        }));
+        this.navRail.setAuthoritativeMessages(userMsgs);
+      }
       const tRender = now();
       this.showState(toWidgetState(contextState, { provider: 'ChatGPT', messages: effectiveMessages }));
       this.perf.record('renderMs', now() - tRender);
@@ -12768,6 +14479,14 @@ class ContentScriptCoordinator {
     } catch (err) {
       console.error('[ChatGPT Context Monitor] Extraction error:', err);
     }
+  }
+
+  _syncRouteVisibility() {
+    const href = typeof location !== 'undefined' ? location.href : '';
+    const visible = isChatGPTChatRoute(href);
+    this.overlayUI.setRouteVisible?.(visible);
+    this.navRail?.setVisible?.(visible);
+    return visible;
   }
 
   /** Shows the view state in the in-page widget and pushes it to an open side panel. */
@@ -12963,6 +14682,15 @@ const ClaudeProvider = {
   conversationId(url) {
     const m = String(url || '').match(/\/chat\/([0-9a-f-]{36})/i);
     return m ? m[1] : null;
+  },
+
+  isChatRoute(url) {
+    try {
+      const path = new URL(String(url || ''), 'https://claude.ai').pathname;
+      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(path);
+    } catch (_) {
+      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(String(url || ''));
+    }
   },
 
   findInput(doc) {
@@ -13765,6 +15493,15 @@ const GeminiProvider = {
     return m ? m[1] : null;
   },
 
+  isChatRoute(url) {
+    try {
+      const path = new URL(String(url || ''), 'https://gemini.google.com').pathname;
+      return /^\/(?:app|gem\/[^/]+)(?:\/|$)/i.test(path);
+    } catch (_) {
+      return /^\/(?:app|gem\/[^/]+)(?:\/|$)/i.test(String(url || ''));
+    }
+  },
+
   findInput(doc) {
     return doc.querySelector(this.inputSelector);
   },
@@ -14076,6 +15813,7 @@ function providerForHost(hostname) {
 
 
 
+
 const API_TTL_MS = 60000; // Saved copy stays fresh for a minute; a reply finishing re-reads it at once
 const EMPTY_RETRY_MS = 3000; // A saved copy with no turns yet (brand-new chat) is read again this soon
 const API_BACKOFF_MS = 15000; // After a failed read, wait before trying again (Refresh skips this)
@@ -14151,8 +15889,32 @@ class ProviderCoordinator {
     }
   }
 
+  _isChatRoute() {
+    if (typeof this.provider.isChatRoute !== 'function') return true;
+    const href = typeof location !== 'undefined' ? location.href : '';
+    return this.provider.isChatRoute(href);
+  }
+
+  _syncRouteVisibility() {
+    const visible = this._isChatRoute();
+    this.overlayUI.setRouteVisible?.(visible);
+    this.navRail?.setVisible?.(visible);
+    return visible;
+  }
+
   init() {
     this.overlayUI.mount();
+    if (this.provider.name === 'Claude' || this.provider.name === 'Gemini') {
+      const selectors = this.provider.name === 'Gemini'
+        ? ['user-query']
+        : ['[data-testid="user-message"]'];
+      this.navRail = new ClaudeNavRail({ selectors });
+      this.navRail.mount();
+    }
+    this._syncRouteVisibility();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('popstate', () => this._syncRouteVisibility());
+    }
     this.domObserver = new ChatGPTDOMObserver({
       onChange: (event) => this.handleDOMChange(event),
       composerSelector: this.provider.inputSelector,
@@ -14631,6 +16393,15 @@ class ProviderCoordinator {
         intelligence: { health: state.intelligence.health.level, advice: state.intelligence.advice.title }
       };
       this.latestState = state;
+      if (!this._syncRouteVisibility()) return;
+      if (this.navRail) {
+        const userMsgs = messages.filter(m => m.role === 'user').map((m, i) => ({
+          id: m.id,
+          index: i + 1,
+          text: m.text || ''
+        }));
+        this.navRail.setAuthoritativeMessages(userMsgs);
+      }
       this.showState(toWidgetState(state, { provider: p.name }));
       this.syncState(state);
     } catch (err) {

@@ -43,8 +43,8 @@ export async function runStripAdaptersTests() {
   };
 
   const cRes = claudeAdapter(claudeState);
-  assert('Claude adapter returns 2 rows (5h and Weekly)', cRes.rows.length === 2 && cRes.rows[0].label === '5h' && cRes.rows[1].label === 'Weekly');
-  assert('Claude 5h row is 67% warn and measured', cRes.rows[0].percent === 67 && cRes.rows[0].state === 'warn' && cRes.rows[0].source === 'measured');
+  assert('Claude adapter returns 2 rows (Session and Weekly)', cRes.rows.length === 2 && cRes.rows[0].label === 'Session' && cRes.rows[1].label === 'Weekly');
+  assert('Claude Session row is 67% warn and measured', cRes.rows[0].percent === 67 && cRes.rows[0].state === 'warn' && cRes.rows[0].source === 'measured');
   assert('Claude context has 96K used and 200K limit', cRes.context.used === 96000 && cRes.context.limit === 200000);
   assert('Claude shows msgsLeft = 28', cRes.msgsLeft === 28);
   assert('Claude adapter never throws on malformed state', claudeAdapter(null).rows.length === 0);
@@ -63,16 +63,16 @@ export async function runStripAdaptersTests() {
   };
 
   const gRes = geminiAdapter(geminiState);
-  assert('Gemini adapter returns 2 rows', gRes.rows.length === 2 && gRes.rows[0].label === '5h' && gRes.rows[1].label === 'Weekly');
-  assert('Gemini 5h row has no heavy usage note', !gRes.rows[0].note);
+  assert('Gemini adapter returns 2 rows', gRes.rows.length === 2 && gRes.rows[0].label === 'Session' && gRes.rows[1].label === 'Weekly');
+  assert('Gemini Session row has no heavy usage note', !gRes.rows[0].note);
   assert('Gemini shows NO message count (msgsLeft is undefined)', gRes.msgsLeft === undefined);
   assert('Gemini rightNote has reset string (resets in ...)', typeof gRes.rightNote === 'string' && gRes.rightNote.startsWith('resets in'));
   assert('Gemini adapter never throws on malformed state', geminiAdapter(null).rows.length === 0);
 
   // Gemini empty limits (initial new chat / consumer account)
   const gEmptyRes = geminiAdapter({ provider: 'Gemini' });
-  assert('Gemini with empty limits still produces 2 rows (5h and Weekly)', gEmptyRes.rows.length === 2 && gEmptyRes.rows[0].label === '5h' && gEmptyRes.rows[1].label === 'Weekly');
-  assert('Gemini empty 5h row has no heavy usage note', !gEmptyRes.rows[0].note);
+  assert('Gemini with empty limits still produces 2 rows (Session and Weekly)', gEmptyRes.rows.length === 2 && gEmptyRes.rows[0].label === 'Session' && gEmptyRes.rows[1].label === 'Weekly');
+  assert('Gemini empty Session row has no heavy usage note', !gEmptyRes.rows[0].note);
 
   // 4. ChatGPT Adapter Tests
   const chatgptState = {

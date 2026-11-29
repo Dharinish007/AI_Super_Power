@@ -20,6 +20,7 @@ import { invalidateText, trustTextCache } from './providers.js';
 import { conversationRef, diagnosticsSnapshot, limitEvidence, addIntelligence } from './coordinator-common.js';
 import { ExportDialog } from '../../ui/widget/export-dialog.js';
 import { ClaudeMessageParser } from '../claude/claude-message-parser.js';
+import { ClaudeNavRail } from '../../features/nav-rail/nav-rail.js';
 
 const API_TTL_MS = 60000; // Saved copy stays fresh for a minute; a reply finishing re-reads it at once
 const EMPTY_RETRY_MS = 3000; // A saved copy with no turns yet (brand-new chat) is read again this soon
@@ -96,8 +97,32 @@ export class ProviderCoordinator {
     }
   }
 
+  _isChatRoute() {
+    if (typeof this.provider.isChatRoute !== 'function') return true;
+    const href = typeof location !== 'undefined' ? location.href : '';
+    return this.provider.isChatRoute(href);
+  }
+
+  _syncRouteVisibility() {
+    const visible = this._isChatRoute();
+    this.overlayUI.setRouteVisible?.(visible);
+    this.navRail?.setVisible?.(visible);
+    return visible;
+  }
+
   init() {
     this.overlayUI.mount();
+    if (this.provider.name === 'Claude' || this.provider.name === 'Gemini') {
+      const selectors = this.provider.name === 'Gemini'
+        ? ['user-query']
+        : ['[data-testid="user-message"]'];
+      this.navRail = new ClaudeNavRail({ selectors });
+      this.navRail.mount();
+    }
+    this._syncRouteVisibility();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('popstate', () => this._syncRouteVisibility());
+    }
     this.domObserver = new ChatGPTDOMObserver({
       onChange: (event) => this.handleDOMChange(event),
       composerSelector: this.provider.inputSelector,
@@ -576,6 +601,15 @@ export class ProviderCoordinator {
         intelligence: { health: state.intelligence.health.level, advice: state.intelligence.advice.title }
       };
       this.latestState = state;
+      if (!this._syncRouteVisibility()) return;
+      if (this.navRail) {
+        const userMsgs = messages.filter(m => m.role === 'user').map((m, i) => ({
+          id: m.id,
+          index: i + 1,
+          text: m.text || ''
+        }));
+        this.navRail.setAuthoritativeMessages(userMsgs);
+      }
       this.showState(toWidgetState(state, { provider: p.name }));
       this.syncState(state);
     } catch (err) {

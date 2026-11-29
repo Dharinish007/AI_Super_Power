@@ -210,8 +210,8 @@ export async function runStripComponentTests() {
     });
 
     const pctRow = comp.stripLeft.querySelector('.u-pct');
-    assert('Usage row at 85% includes ⚠ symbol', pctRow.textContent.includes('85% ⚠') && pctRow.classList.contains('danger'));
-    assert('Estimated usage row gets hatched fill class', comp.stripLeft.querySelector('.u-bar-fill').classList.contains('hatched-danger'));
+    assert('Usage row at 85% uses amber/warn state', pctRow.textContent.includes('85%') && pctRow.classList.contains('warn'));
+    assert('Estimated usage row gets hatched fill class', comp.stripLeft.querySelector('.u-bar-fill').classList.contains('hatched-warn'));
     assert('Ring displays 90% with warn/amber band', comp.ctxVal.textContent.includes('90%') && comp.ctxVal.classList.contains('warn'));
 
     // Test >90% (> 90% is danger / red)
@@ -339,6 +339,53 @@ export async function runStripComponentTests() {
     comp.callbacks.onExportCheckpoint = () => { exportTriggered = true; };
     comp._exportCheckpoint();
     assert('_exportCheckpoint triggers onExportCheckpoint callback', exportTriggered === true);
+
+    // 11. Claude initial loading state & right-side layout (Context -> Messages Left -> Weekly)
+    comp.render({
+      rows: [
+        { label: 'Session', state: 'ok', percent: 0, resetsAt: null, source: 'measured' },
+        { label: 'Weekly', state: 'ok', percent: 0, resetsAt: null, source: 'measured' }
+      ],
+      context: { used: 0, limit: 200000, source: 'estimated' },
+      messages: [],
+      provider: 'Claude'
+    });
+    assert('Claude initial loading state shows "Chat with AI to calculate your usage..." and hides trackers',
+      comp.freshNote.textContent === 'Chat with AI to calculate your usage...' &&
+      !comp.freshNote.classList.contains('hide') &&
+      comp.usageRowsWrap.classList.contains('hide')
+    );
+
+    comp.render({
+      rows: [
+        { label: 'Session', state: 'ok', percent: 10, resetsAt: Date.now() + 4 * 3600000 + 12 * 60000 + 35000, source: 'measured' },
+        { label: 'Weekly', state: 'ok', percent: 15, resetsAt: Date.now() + 86400000, source: 'measured' }
+      ],
+      context: { used: 40000, limit: 200000, source: 'estimated' },
+      breakdown: { user: 10000, assistant: 20000, system: 10000 },
+      messages: [{ role: 'user', text: 'hi' }],
+      msgsLeft: 12,
+      provider: 'Claude'
+    });
+    const lChildren = comp.stripLeft.children;
+    const sessIdx = lChildren.indexOf(comp.usageRowsWrap);
+    const msgsIdx = lChildren.indexOf(comp.ctxMsgs);
+    const weeklyIdx = lChildren.indexOf(comp.weeklyWrap);
+    const rChildren = comp.stripRight.children;
+    const ctxIdx = rChildren.indexOf(comp.ctxRow);
+    const menuIdx = rChildren.indexOf(comp.menuWrap);
+    assert('Claude layout order is Session -> Messages Left -> Weekly -> Context Circle',
+      sessIdx >= 0 && msgsIdx > sessIdx && weeklyIdx > msgsIdx && ctxIdx >= 0 && menuIdx > ctxIdx && !comp.weeklyWrap.classList.contains('hide')
+    );
+    const weeklyResetText = comp.weeklyWrap.querySelector('.u-reset')?.textContent || '';
+    assert('Weekly reset omits seconds', !/\d+s\b/.test(weeklyResetText));
+    assert('Claude breakdown percentages are hidden from visible strip UI',
+      comp.breakdownRow.classList.contains('hide')
+    );
+    const sessionResetText = comp.usageRowsWrap.querySelector('.u-reset')?.textContent || '';
+    assert('Claude Session reset displays h/m/s and 12-hour AM/PM clock time without "Resets"',
+      /\d+h\s+\d+m\s+\d+s/.test(sessionResetText) && /\b(AM|PM)\b/i.test(sessionResetText) && !/resets/i.test(sessionResetText)
+    );
 
   } finally {
     globalThis.document = origDoc;

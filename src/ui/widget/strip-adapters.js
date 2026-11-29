@@ -43,7 +43,7 @@ export function claudeAdapter(viewState = {}, _settings = {}) {
 
     if (session || limits.length === 0) {
       rows.push({
-        label: '5h',
+        label: 'Session',
         state: sessionState,
         percent: sessionPct,
         resetsAt: session?.resetsAt ? (typeof session.resetsAt === 'number' ? new Date(session.resetsAt).toISOString() : String(session.resetsAt)) : undefined,
@@ -136,7 +136,7 @@ export function geminiAdapter(viewState = {}, _settings = {}) {
       : (session?.blocked ? 'danger' : 'ok');
 
     rows.push({
-      label: '5h',
+      label: 'Session',
       state: sessionState,
       percent: sessionPct,
       resetsAt: session?.resetsAt ? (typeof session.resetsAt === 'number' ? new Date(session.resetsAt).toISOString() : String(session.resetsAt)) : undefined,

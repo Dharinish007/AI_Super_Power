@@ -88,6 +88,20 @@ import { formatChatExport } from '../widget/widget-state.js';
   const skills = CapsulePanel(root, { kind: 'skill', storage, page, toast, reveal: () => select('skills') });
   const settingsView = SettingsView(root, { storage });
 
+  const refreshTabVisibility = async () => {
+    try {
+      const data = await storage.get([CAPSULES_KEY, SKILLS_KEY]);
+      const hasCapsules = Array.isArray(data?.[CAPSULES_KEY]) && data[CAPSULES_KEY].length > 0;
+      const hasSkills = Array.isArray(data?.[SKILLS_KEY]) && data[SKILLS_KEY].length > 0;
+      show(tabBtns.capsules, hasCapsules);
+      show(tabBtns.skills, hasSkills);
+      if ((active === 'capsules' && !hasCapsules) || (active === 'skills' && !hasSkills)) {
+        active = 'context';
+        render();
+      }
+    } catch (_) {}
+  };
+  refreshTabVisibility();
   render(); // Until the active tab is known
 
   // Tooltips: the native title, from data-tip (set by the shared components)

@@ -2,7 +2,7 @@
  * Unit Tests for Context Monitor pure formatters (ui/formatters.js)
  */
 
-import { formatPercent, colorForPercent, levelForPercent, formatLeft, formatMsgs, formatReset, formatTokens, threshold, bandFor, calculateSegmentPercents } from '../../src/ui/shared/formatters.js';
+import { formatPercent, colorForPercent, levelForPercent, formatLeft, formatMsgs, formatReset, formatTokens, threshold, bandFor, calculateSegmentPercents, usageState } from '../../src/ui/shared/formatters.js';
 
 export function runFormattersTests() {
   console.log('--- Running Pure Formatter Unit Tests ---');
@@ -28,6 +28,13 @@ export function runFormattersTests() {
 
   const p0 = formatPercent(0);
   assert('formatPercent(0) -> 0%, good, 🟢', p0.text === '0%' && p0.level === 'good' && p0.emoji === '🟢');
+
+  // usageState thresholds (59%, 60%, 85%, 86%)
+  assert('usageState(59) -> green', usageState(59) === 'green');
+  assert('usageState(60) -> amber', usageState(60) === 'amber');
+  assert('usageState(85) -> amber', usageState(85) === 'amber');
+  assert('usageState(86) -> red', usageState(86) === 'red');
+  assert('usageState(null) -> unknown', usageState(null) === 'unknown');
 
   const p48 = formatPercent(48);
   assert('formatPercent(48) -> 48%, good, 🟢, color green',

@@ -101,6 +101,18 @@ export async function runProvidersTests() {
     // ------------------------------------------------------------------ Claude: ids, models, limits
     assert('Claude conversation id from /chat/<uuid>; new chat has none',
       ClaudeProvider.conversationId(`https://claude.ai/chat/${CLAUDE_CONV}`) === CLAUDE_CONV && ClaudeProvider.conversationId('https://claude.ai/new') === null);
+    assert('Gemini isChatRoute restricts to /app and /gem/... routes',
+      GeminiProvider.isChatRoute('https://gemini.google.com/app') === true &&
+      GeminiProvider.isChatRoute('https://gemini.google.com/app/1234abcd') === true &&
+      GeminiProvider.isChatRoute('https://gemini.google.com/gem/abc/1234abcd') === true &&
+      GeminiProvider.isChatRoute('https://gemini.google.com/settings') === false
+    );
+    assert('Claude isChatRoute restricts to /chat/... and /new only',
+      ClaudeProvider.isChatRoute('https://claude.ai/new') === true &&
+      ClaudeProvider.isChatRoute(`https://claude.ai/chat/${CLAUDE_CONV}`) === true &&
+      ClaudeProvider.isChatRoute('https://claude.ai/') === false &&
+      ClaudeProvider.isChatRoute('https://claude.ai/settings') === false &&
+      ClaudeProvider.isChatRoute('https://claude.ai/projects') === false);
     assert('Claude model keys: API slugs and selector text agree',
       claudeModelKey('claude-opus-5-5') === 'opus-5.5' && claudeModelKey('Opus 5.5') === 'opus-5.5' &&
       claudeModelKey('claude-sonnet-4-5-20250929') === 'sonnet-4.5' && claudeModelKey('claude-3-5-sonnet-20241022') === 'sonnet-3.5' &&

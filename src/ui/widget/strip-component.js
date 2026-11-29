@@ -16,7 +16,7 @@
  */
 
 import { h, setText, setAttr, show, iconButton, textButton, ICONS } from '../shared/dom.js';
-import { formatTokens, formatReset, formatMsgs, threshold, bandFor } from '../shared/formatters.js';
+import { formatTokens, formatReset, formatMsgs, threshold, bandFor, usageState } from '../shared/formatters.js';
 import { ResetCountdown } from '../../features/countdown/countdown.js';
 import { shouldShowNewChatSuggestion } from '../../features/alerts/alerts.js';
 import { formatBiggestItemDisplay, scrollToItem } from '../../features/biggest-item/biggest-item.js';
@@ -148,26 +148,31 @@ export class StripComponent {
       if (this.callbacks.onToggleDev) this.callbacks.onToggleDev(this.devOpen);
     });
 
-    // 2. Main Strip Box - single straight line floating below chat input
+    // 2. Main Strip Box - text & thin lines above chat input
     this.strip = h('div', 'strip-box', this.root);
     this.strip.setAttribute('role', 'region');
     this.strip.setAttribute('tabindex', '0');
     this.strip.setAttribute('aria-label', 'AI Chat Usage and Context Strip');
     this.strip.setAttribute('aria-expanded', 'false');
 
-    // Left Container: Session / 5h, separator, Weekly, or ChatGPT Usage button
-    this.stripLeft = h('div', 'strip-top', this.strip);
+    this.stripMainRow = h('div', 'strip-main-row', this.strip);
+
+    // Left Container: 1. Session -> 2. Messages Left -> (space) -> 3. Weekly Usage
+    this.stripLeft = h('div', 'strip-top', this.stripMainRow);
     this.stripTop = this.stripLeft; // Compatibility alias for tests & callers
     this.stripBottomLeft = this.stripLeft; // Compatibility alias
 
-    // Dedicated wrapper for usage bar rows so clearing rows never removes limitBtn/ctxMsgs
+    // 1. Session Usage wrapper
     this.usageRowsWrap = h('div', 'strip-rows', this.stripLeft);
+
+    // 2. Messages left
+    this.ctxMsgs = h('div', 'ctx-msgs hide', this.stripLeft);
+
+    // 3. Weekly Usage wrapper
+    this.weeklyWrap = h('div', 'strip-weekly-wrap hide', this.stripLeft);
 
     // Divider between top row and bottom row (kept hidden for compatibility)
     this.stripDivider = h('div', 'strip-divider hide', this.strip);
-
-    // Left elements: "~N msgs left" (Claude/Gemini) + "Usage" button (ChatGPT)
-    this.ctxMsgs = h('div', 'ctx-msgs hide', this.stripLeft);
 
     // ChatGPT Usage button & popover
     this.limitBtn = h('button', 'acm-limit-btn hide', this.stripLeft, 'Usage');
@@ -179,12 +184,16 @@ export class StripComponent {
     this.limitBox.setAttribute('role', 'dialog');
     this.limitBox.setAttribute('aria-label', 'Usage details');
 
-    // Right Side: model name in Claude + context circle + percentage beside it (◔) 20%
-    this.stripRight = h('div', 'strip-bottom-right', this.strip);
+    // Right Side: 4. Context Circle (extreme right) + Three-dot menu
+    this.stripRight = h('div', 'strip-bottom-right', this.stripMainRow);
     this.stripBottom = this.strip; // Compatibility alias
     this.stripBottomRight = this.stripRight; // Compatibility alias
 
-    // Model name in Claude (shown before the context circle)
+    // Breakdown row (kept hidden in visible strip UI) + initial loading message
+    this.breakdownRow = h('div', 'strip-breakdown-row hide', this.strip);
+    this.freshNote = h('div', 'strip-fresh-note hide', this.strip, 'Chat with AI to calculate your usage...');
+
+    // Model name in Claude (hidden)
     this.ctxModel = h('span', 'ctx-model hide', this.stripRight);
 
     this.ctxRow = h('div', 'ctx-row', this.stripRight);
@@ -228,6 +237,55 @@ export class StripComponent {
 
     // Percentage directly beside the circle
     this.ctxVal = h('span', 'ctx-pct', this.ctxRingWrap, '—');
+
+    // Three-dot menu (⋯) at far right with dynamic upward/downward placement
+    this.menuWrap = h('div', 'ext-menu-wrap', this.stripRight);
+    this.menuBtn = h('button', 'ext-menu-trigger', this.menuWrap, '⋯');
+    this.menuBtn.type = 'button';
+    this.menuBtn.setAttribute('aria-label', 'More actions');
+    this.menuBtn.setAttribute('aria-haspopup', 'menu');
+    this.menuBtn.setAttribute('aria-expanded', 'false');
+    this.menuEl = h('div', 'ext-menu hide', this.menuWrap);
+    this.menuEl.setAttribute('role', 'menu');
+    const menuItems = [
+      { label: '↻ Refresh', action: () => this.callbacks.onRefresh?.() },
+      { label: '↗ Export chat', action: () => this.callbacks.onExportClick?.() },
+      { sep: true },
+      { label: 'Hide strip', destructive: true, action: () => this.callbacks.onHideStrip?.() }
+    ];
+    for (const item of menuItems) {
+      if (item.sep) {
+        h('div', 'ext-menu-sep', this.menuEl);
+        continue;
+      }
+      const mi = h('button', `ext-menu-item${item.destructive ? ' destructive' : ''}`, this.menuEl, item.label);
+      mi.type = 'button';
+      mi.setAttribute('role', 'menuitem');
+      mi.addEventListener('click', (e) => {
+        e.stopPropagation();
+        show(this.menuEl, false);
+        this.menuBtn.setAttribute('aria-expanded', 'false');
+        this.menuBtn.focus();
+        item.action();
+      });
+    }
+    this.menuBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const open = this.menuEl.classList.contains('hide');
+      if (open && typeof this.menuBtn.getBoundingClientRect === 'function') {
+        const rect = this.menuBtn.getBoundingClientRect();
+        const vh = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
+        this.menuEl.classList.toggle('flip-below', rect.top < vh * 0.45);
+      }
+      show(this.menuEl, open);
+      this.menuBtn.setAttribute('aria-expanded', String(open));
+    });
+    this.menuBtn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        this.menuBtn.click();
+      }
+    });
 
     // Context breakdown popover on hover (~220px wide, anchored above circle)
     this.ctxPopover = h('div', 'acm-popover ctx-breakdown-popover hide', this.stripRight);
@@ -307,14 +365,26 @@ export class StripComponent {
           this.ringBtn.setAttribute('aria-expanded', 'false');
         }
       }
+      if (this.menuEl && !this.menuEl.classList.contains('hide')) {
+        if (!inEl(this.menuEl) && !inEl(this.menuBtn)) {
+          show(this.menuEl, false);
+          this.menuBtn.setAttribute('aria-expanded', 'false');
+        }
+      }
     };
     this._popoverKeyHandler = (e) => {
       if (e.key === 'Escape') {
         this._ctxPinned = false;
         show(this.ctxPopover, false);
         show(this.limitBox, false);
+        const menuWasOpen = this.menuEl && !this.menuEl.classList.contains('hide');
+        if (this.menuEl) show(this.menuEl, false);
         this.ringBtn.setAttribute('aria-expanded', 'false');
         this.limitBtn.setAttribute('aria-expanded', 'false');
+        if (this.menuBtn) {
+          this.menuBtn.setAttribute('aria-expanded', 'false');
+          if (menuWasOpen) this.menuBtn.focus();
+        }
       }
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -492,27 +562,39 @@ export class StripComponent {
     this.strip.style.display = '';
 
     const isChatGPT = data.provider === 'ChatGPT';
+    const isClaude = data.provider === 'Claude';
 
     // -------------------------------------------------------------------------
-    // 1. Render Top Row: 5h and Weekly limit bars (Claude & Gemini side-by-side)
+    // 1. Render Top Row: Session and Weekly limit bars (Claude & Gemini)
     // -------------------------------------------------------------------------
     this.usageRowsWrap.textContent = '';
+    if (this.weeklyWrap) this.weeklyWrap.textContent = '';
     this.dUsage.textContent = '';
     let hasUsageDetails = false;
     let primaryResetTs = null;
     let primaryResetEl = null;
 
+    const isFreshChat = (!ctx?.used || ctx.used === 0) && (!Array.isArray(data.messages) || data.messages.length === 0);
+
     // Filter rows: for ChatGPT, remove 5h and Weekly bars (rendered inside Usage popover)
-    const visibleRows = isChatGPT
+    const visibleRows = (isChatGPT || isFreshChat)
       ? []
       : rows;
 
+    let hasWeeklyInRight = false;
+    let hasSessionInLeft = false;
+
     for (const r of visibleRows) {
-      const uRow = h('div', 'u-row', this.usageRowsWrap);
+      const displayLabel = r.label === '5h' ? 'Session' : r.label;
+      const isWeeklyRight = (isClaude || data.provider === 'Gemini') && displayLabel?.toLowerCase().includes('weekly') && this.weeklyWrap;
+      const targetParent = isWeeklyRight ? this.weeklyWrap : this.usageRowsWrap;
+      if (isWeeklyRight) hasWeeklyInRight = true;
+      else hasSessionInLeft = true;
+
+      const uRow = h('div', 'u-row', targetParent);
       uRow.setAttribute('tabindex', '0');
 
-      // Label (e.g. "5h", "Weekly")
-      h('span', 'u-label', uRow, r.label);
+      h('span', 'u-label', uRow, displayLabel);
 
       if (r.state === 'unlimited') {
         const noteText = r.note || 'No limit · subject to safeguards';
@@ -520,7 +602,10 @@ export class StripComponent {
         noteEl.style.color = 'var(--muted)';
       } else if (typeof r.percent === 'number' && Number.isFinite(r.percent)) {
         const pct = Math.round(r.percent);
-        const t = threshold(pct);
+        const stMap = usageState(pct);
+        const t = isClaude
+          ? { state: stMap === 'green' ? 'ok' : stMap === 'amber' ? 'warn' : 'danger', symbol: '' }
+          : threshold(pct);
         const isEst = r.source === 'estimated';
 
         // Flat solid progress bar
@@ -534,13 +619,15 @@ export class StripComponent {
         const pctEl = h('span', `u-pct ${t.state}`, uRow, t.symbol ? `${pct}% ${t.symbol}` : `${pct}%`);
         if (isEst) pctEl.title = 'Estimated';
 
-        const isSessionRow = r.label?.toLowerCase().includes('5h') || r.label?.toLowerCase().includes('session');
+        const isSessionRow = displayLabel?.toLowerCase().includes('5h') || displayLabel?.toLowerCase().includes('session');
         const resetStr = r.resetsAt
-          ? (formatReset(r.resetsAt, Date.now(), { withSeconds: true, withExact: isSessionRow }) || formatReset(r.resetsAt) || '')
+          ? (isSessionRow
+              ? (formatReset(r.resetsAt, Date.now(), { withSeconds: true, withExact: true }) || formatReset(r.resetsAt) || '')
+              : (formatReset(r.resetsAt, Date.now(), { withSeconds: false }) || ''))
           : '';
         if (resetStr) {
           const rReset = h('span', 'u-reset', uRow, `· ${resetStr}`);
-          if (data.features?.countdown !== false) {
+          if (isSessionRow && data.features?.countdown !== false) {
             const rTs = typeof r.resetsAt === 'number' ? (r.resetsAt < 1e12 ? r.resetsAt * 1000 : r.resetsAt) : Date.parse(r.resetsAt);
             const curPrimaryTs = typeof primaryResetTs === 'number' ? (primaryResetTs < 1e12 ? primaryResetTs * 1000 : primaryResetTs) : (primaryResetTs ? Date.parse(primaryResetTs) : null);
             if (!primaryResetTs || (rTs && curPrimaryTs && rTs < curPrimaryTs)) {
@@ -550,32 +637,47 @@ export class StripComponent {
           }
         }
 
+        uRow.title = `${displayLabel}: ${pct}% used${resetStr ? ` · ${resetStr}` : ''}`;
+
         // Gemini: remove heavy usage wording near usage tracker
         if (r.note && !(data.provider === 'Gemini' && r.note.toLowerCase().includes('heavy'))) {
           h('span', 'u-note', uRow, r.note);
         }
 
         const dRow = h('div', 'drawer-row usage-row', this.dUsage);
-        const tag = isEst ? '🟡 est.' : '🟢 measured';
-        const parts = [r.label, `${pct}%`, resetStr, tag].filter(Boolean);
+        const tag = isEst ? 'est.' : 'measured';
+        const parts = [displayLabel, `${pct}%`, resetStr, tag].filter(Boolean);
         setText(dRow, parts.join(' · '));
         hasUsageDetails = true;
       } else {
-        // Missing field -> show "N/A"
+        // Missing field -> show "Not available" on Claude or "N/A"
         const barTrack = h('div', 'u-bar-track', uRow);
         const barFill = h('div', 'u-bar-fill neutral', barTrack);
         barFill.style.width = '0%';
-        h('span', 'u-pct neutral', uRow, 'N/A');
+        h('span', 'u-pct neutral', uRow, isClaude ? 'Not available' : 'N/A');
         if (r.note && !(data.provider === 'Gemini' && r.note.toLowerCase().includes('heavy'))) {
           h('span', 'u-note', uRow, r.note);
         }
       }
     }
     show(this.dUsage, hasUsageDetails);
+    if (this.weeklyWrap) show(this.weeklyWrap, hasWeeklyInRight);
 
-    // Display left container (Usage button on ChatGPT, or 5h/Weekly bars on Claude/Gemini)
-    show(this.usageRowsWrap, !isChatGPT && visibleRows.length > 0);
-    show(this.stripTop, isChatGPT || visibleRows.length > 0);
+    // Breakdown percentages removed from visible strip UI (retained internally in stats/breakdown)
+    if (this.breakdownRow) {
+      this.breakdownRow.textContent = '';
+      show(this.breakdownRow, false);
+    }
+    if (this.freshNote) {
+      show(this.freshNote, isFreshChat);
+    }
+    if (this.ctxRow) {
+      show(this.ctxRow, !isFreshChat);
+    }
+
+    // Display left container (Usage button on ChatGPT, or Session/Weekly bars on Claude/Gemini)
+    show(this.usageRowsWrap, !isChatGPT && hasSessionInLeft);
+    show(this.stripTop, (isChatGPT && !isFreshChat) || hasSessionInLeft);
     show(this.stripDivider, !isChatGPT && visibleRows.length > 0);
 
     if (primaryResetTs && primaryResetEl && data.features?.countdown !== false) {
@@ -586,11 +688,14 @@ export class StripComponent {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Render Left ("Limit" button for ChatGPT) & Right (Model + (◔) 20%)
+    // 2. Render Left ("Limit" button for ChatGPT) & Right (Context Circle)
     // -------------------------------------------------------------------------
     if (isChatGPT) {
-      show(this.limitBtn, true);
-      show(this.ctxMsgs, false); // Requirement 2: remove msg left in ChatGPT
+      show(this.limitBtn, !isFreshChat);
+      show(this.ctxMsgs, false);
+    } else if (isFreshChat) {
+      show(this.limitBtn, false);
+      show(this.ctxMsgs, false);
     } else {
       show(this.limitBtn, false);
       if (typeof data.msgsLeft === 'number' && Number.isFinite(data.msgsLeft)) {

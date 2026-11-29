@@ -22,6 +22,16 @@ import { ChatGPTDOMObserver } from '../chatgpt/chatgpt-dom.js';
 import { RequestObserver } from '../../../network/request-observer.js';
 import { badgeSender, conversationRef, diagnosticsSnapshot, limitEvidence, addIntelligence } from './coordinator-common.js';
 import { formatTokens } from '../../ui/shared/formatters.js';
+import { ClaudeNavRail } from '../../features/nav-rail/nav-rail.js';
+
+export function isChatGPTChatRoute(url) {
+  try {
+    const path = new URL(String(url || ''), 'https://chatgpt.com').pathname;
+    return /^\/(?:$|c\/[^/]+|g\/[^/]+(?:\/c\/[^/]+)?|share\/[^/]+)/i.test(path);
+  } catch (_) {
+    return true;
+  }
+}
 
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const round1 = (n) => Math.round(n * 10) / 10;
@@ -409,6 +419,12 @@ export class ContentScriptCoordinator {
 
     // Mount the in-page widgets (Context and Capsule pills)
     this.overlayUI.mount();
+    this.navRail = new ClaudeNavRail({ selectors: ['[data-message-author-role="user"]'] });
+    this.navRail.mount();
+    this._syncRouteVisibility();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('popstate', () => this._syncRouteVisibility());
+    }
 
     // Start DOM observing
     this.domObserver = new ChatGPTDOMObserver({
@@ -1025,6 +1041,15 @@ export class ContentScriptCoordinator {
       this.latestState = contextState;
 
       // 10. Update in-page floating HUD
+      if (!this._syncRouteVisibility()) return;
+      if (this.navRail) {
+        const userMsgs = effectiveMessages.filter(m => m.role === 'user').map((m, i) => ({
+          id: m.id,
+          index: i + 1,
+          text: m.text || ''
+        }));
+        this.navRail.setAuthoritativeMessages(userMsgs);
+      }
       const tRender = now();
       this.showState(toWidgetState(contextState, { provider: 'ChatGPT', messages: effectiveMessages }));
       this.perf.record('renderMs', now() - tRender);
@@ -1039,6 +1064,14 @@ export class ContentScriptCoordinator {
     } catch (err) {
       console.error('[ChatGPT Context Monitor] Extraction error:', err);
     }
+  }
+
+  _syncRouteVisibility() {
+    const href = typeof location !== 'undefined' ? location.href : '';
+    const visible = isChatGPTChatRoute(href);
+    this.overlayUI.setRouteVisible?.(visible);
+    this.navRail?.setVisible?.(visible);
+    return visible;
   }
 
   /** Shows the view state in the in-page widget and pushes it to an open side panel. */

@@ -19,7 +19,10 @@
 
 import { alertLevel } from '../widget/widget-state.js';
 import { h, RowList, textButton, iconButton, ICONS, setText, show, fmtK, fmtInt } from '../shared/dom.js';
-import { formatTokens, formatPercent, formatReset } from '../shared/formatters.js';
+import { formatTokens, formatReset, formatClockReset, usageState } from '../shared/formatters.js';
+
+const SP_RING_R = 58;
+const SP_RING_C = 2 * Math.PI * SP_RING_R;
 
 /**
  * Builds a scrolling `.body` and a `.foot` under `parent`.
@@ -30,11 +33,74 @@ import { formatTokens, formatPercent, formatReset } from '../shared/formatters.j
  */
 export function ContextView(parent, { actions }) {
   let devOpen = false;
+  let pinned = false;
 
   const el = h('div', 'body', parent);
 
-  // --- Main Header & Stacked Bar (Hero) ---
-  const hero = h('div', 'hero', el);
+  // --- Side Panel Header ("Context", Back arrow in breakdown, Pin, Close) ---
+  const spHeader = h('div', 'sp-header', el);
+  const spHeadLeft = h('div', 'sp-header-left', spHeader);
+  const backBtn = h('button', 'ib hide', spHeadLeft, '←');
+  backBtn.type = 'button';
+  backBtn.setAttribute('aria-label', 'Back to Context ring');
+  const spTitle = h('span', 'sp-header-title', spHeadLeft, 'Context');
+
+  const spHeadActions = h('div', 'sp-header-actions', spHeader);
+  const pinBtn = h('button', 'ib', spHeadActions, '📌');
+  pinBtn.type = 'button';
+  pinBtn.title = 'Pin view';
+  pinBtn.setAttribute('aria-label', 'Pin panel');
+  pinBtn.setAttribute('aria-pressed', 'false');
+  pinBtn.addEventListener('click', () => {
+    pinned = !pinned;
+    pinBtn.setAttribute('aria-pressed', String(pinned));
+    pinBtn.style.opacity = pinned ? '1' : '0.6';
+  });
+
+  const closeBtn = h('button', 'ib', spHeadActions, '✕');
+  closeBtn.type = 'button';
+  closeBtn.title = 'Close panel';
+  closeBtn.setAttribute('aria-label', 'Close panel');
+  closeBtn.addEventListener('click', () => {
+    try { window.close(); } catch (_) {}
+  });
+
+  // --- Default View: Circular Progress Ring ---
+  const ringView = h('div', 'sp-ring-view', el);
+  const ringBtn = h('button', 'sp-ring-btn', ringView);
+  ringBtn.type = 'button';
+  ringBtn.setAttribute('aria-label', 'Context usage ring: click for breakdown');
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const spSvg = document.createElementNS(NS, 'svg');
+  spSvg.setAttribute('class', 'sp-ring-svg');
+  spSvg.setAttribute('viewBox', '0 0 144 144');
+  spSvg.setAttribute('aria-hidden', 'true');
+  const spTrack = document.createElementNS(NS, 'circle');
+  spTrack.setAttribute('class', 'sp-ring-track');
+  spTrack.setAttribute('cx', '72');
+  spTrack.setAttribute('cy', '72');
+  spTrack.setAttribute('r', String(SP_RING_R));
+  spSvg.appendChild(spTrack);
+
+  const spArc = document.createElementNS(NS, 'circle');
+  spArc.setAttribute('class', 'sp-ring-arc ok');
+  spArc.setAttribute('cx', '72');
+  spArc.setAttribute('cy', '72');
+  spArc.setAttribute('r', String(SP_RING_R));
+  spArc.setAttribute('stroke-dasharray', String(SP_RING_C));
+  spArc.setAttribute('stroke-dashoffset', String(SP_RING_C));
+  spSvg.appendChild(spArc);
+  ringBtn.appendChild(spSvg);
+
+  const ringCenter = h('span', 'sp-ring-center', ringBtn, '0%');
+  const ringPrimary = h('div', 'sp-ring-primary', ringView, 'Not available');
+  const ringSecondary = h('div', 'sp-ring-secondary', ringView, '0% used');
+  const ringFreshNote = h('div', 'strip-fresh-note hide', ringView, 'Usage will be calculated after your next message.');
+
+  // --- Breakdown View (opened by clicking the ring) ---
+  const breakdownWrap = h('div', 'hide', el);
+  const hero = h('div', 'hero', breakdownWrap);
 
   const topRow = h('div', 'drawer-header', hero);
   const titleBox = h('div', 'top', topRow);
@@ -44,13 +110,17 @@ export function ContextView(parent, { actions }) {
   gearBtn.b.classList.add('drawer-gear');
   gearBtn.b.setAttribute('aria-expanded', 'false');
 
-  // Save card when chat is full (>= 80%)
+  const bdHero = h('div', 'sp-breakdown-hero', hero);
+  const bdPct = h('span', 'sp-breakdown-pct', bdHero, '0%');
+  const bdLeft = h('span', 'sp-breakdown-left', bdHero, 'Not available');
+
+  // Save card when chat is full (>= 85%)
   const saveCard = h('div', 'card warn hide', hero);
   const saveText = h('div', 't', saveCard);
   h('div', 'm', saveCard, 'Save it as a Capsule, then insert it in a new chat to keep going.');
-  textButton(h('div', 'btns', saveCard), '📦 Save as Capsule', () => actions.saveAsCapsule());
+  textButton(h('div', 'btns', saveCard), 'Save as Capsule', () => actions.saveAsCapsule());
 
-  // One stacked bar
+  // One stacked bar (no circles in this view)
   const stackBar = h('div', 'stack-bar', hero);
   stackBar.setAttribute('role', 'progressbar');
   stackBar.setAttribute('aria-label', 'Context distribution');
@@ -58,8 +128,11 @@ export function ContextView(parent, { actions }) {
   const segAsst = h('span', 'seg seg-asst', stackBar);
   const segSys = h('span', 'seg seg-sys', stackBar);
 
-  // Legend
-  const legend = h('div', 'drawer-legend', hero);
+  // Three rows: colored dot + label + raw token count + percentage
+  const bdList = h('div', 'sp-breakdown-list', hero);
+
+  // Compatibility legend refs
+  const legend = h('div', 'drawer-legend hide', hero);
   const legUser = h('span', null, legend);
   h('span', 'sep', legend, '|');
   const legAsst = h('span', null, legend);
@@ -73,7 +146,7 @@ export function ContextView(parent, { actions }) {
   warnLine.setAttribute('role', 'status');
 
   // --- Main Content: Biggest Item & Usage ---
-  const mainSec = h('div', 'drawer-main', el);
+  const mainSec = h('div', 'drawer-main', breakdownWrap);
   mainSec.style.cssText = 'padding: 0 16px 12px;';
 
   // "Biggest item: <name> · <tokens>" row (shown only when data exists)
@@ -81,10 +154,21 @@ export function ContextView(parent, { actions }) {
   h('span', 'k', bigRow, 'Biggest item:');
   const bigVal = h('span', 'v', bigRow);
 
-  // Usage section with exactly two rows (Session & Weekly)
+  // Usage section with two separate rows (Session & Weekly)
   const usageSec = h('div', 'drawer-usage hide', mainSec);
   const sessionRow = h('div', 'drawer-row usage-row hide', usageSec);
   const weeklyRow = h('div', 'drawer-row usage-row hide', usageSec);
+
+  const updatedFooter = h('div', 'sp-footer-updated', breakdownWrap, 'Updated —');
+
+  const setBreakdownMode = (open) => {
+    show(ringView, !open);
+    show(breakdownWrap, open);
+    show(backBtn, open);
+    setText(spTitle, open ? 'Context breakdown' : 'Context');
+  };
+  ringBtn.addEventListener('click', () => setBreakdownMode(true));
+  backBtn.addEventListener('click', () => setBreakdownMode(false));
 
   // --- Developer View (Hidden by default, opened by gear icon) ---
   const devView = h('div', 'dev-view hide', mainSec);
@@ -187,7 +271,39 @@ export function ContextView(parent, { actions }) {
     show(saveCard, full);
     if (full) setText(saveText, `💡 This chat is ${vm.percentage}% full`);
 
-    // 2. Stacked Bar & Legend
+    // 1b. Update Default Ring View & Breakdown View header
+    const pctNum = ready && typeof vm.percentage === 'number' && Number.isFinite(vm.percentage)
+      ? Math.round(vm.percentage)
+      : 0;
+    const isFreshChat = !ready || ((vm.usedTokens || 0) === 0 && (vm.turns || 0) === 0);
+    const remTokens = ready && typeof vm.remainingTokens === 'number' ? formatTokens(vm.remainingTokens) : null;
+    const stBand = usageState(pctNum);
+    const arcClass = stBand === 'green' ? 'ok' : stBand === 'amber' ? 'warn' : 'danger';
+
+    setText(ringCenter, `${pctNum}%`);
+    spArc.setAttribute('stroke-dashoffset', String(SP_RING_C * (1 - Math.min(100, Math.max(0, pctNum)) / 100)));
+    spArc.className.baseVal = `sp-ring-arc ${arcClass}`;
+
+    if (isFreshChat) {
+      setText(ringPrimary, remTokens ? `${remTokens} tokens left` : 'Ready');
+      setText(ringSecondary, '0% used');
+      show(ringFreshNote, true);
+    } else {
+      const remLabel = remTokens ? `${remTokens} tokens left` : 'Not available';
+      const paceStr = typeof vm.exchangesLeft === 'number' && Number.isFinite(vm.exchangesLeft)
+        ? ` · About ${vm.exchangesLeft} messages left at this pace`
+        : '';
+      setText(ringPrimary, remLabel);
+      setText(ringSecondary, `${pctNum}% used${paceStr}`);
+      show(ringFreshNote, false);
+    }
+
+    setText(bdPct, `${pctNum}%`);
+    setText(bdLeft, remTokens ? `${remTokens} tokens left` : 'Not available');
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    setText(updatedFooter, `Updated ${nowTime}`);
+
+    // 2. Stacked Bar, Breakdown Rows & Legend
     const st = vm.stats || { user: 0, assistant: 0, hidden: 0 };
     const totalLimit = vm.contextLimit || 200000;
     const youPct = totalLimit > 0 ? Math.round(((st.user || 0) / totalLimit) * 100) : 0;
@@ -202,6 +318,21 @@ export function ContextView(parent, { actions }) {
     setText(legAsst, `${vm.provider || 'Assistant'} & tools ${asstPct}%`);
     setText(legSys, `System & memory ${sysPct}%`);
 
+    bdList.textContent = '';
+    const bdRowsData = [
+      { label: 'You', tokens: st.user, pct: youPct, seg: 'seg-user' },
+      { label: `${vm.provider || 'Assistant'} & tools`, tokens: st.assistant, pct: asstPct, seg: 'seg-asst' },
+      { label: 'System & memory', tokens: st.hidden, pct: sysPct, seg: 'seg-sys' }
+    ];
+    for (const row of bdRowsData) {
+      const item = h('div', 'sp-breakdown-item', bdList);
+      const nameWrap = h('span', 'sp-breakdown-name', item);
+      h('span', `strip-dot ${row.seg}`, nameWrap);
+      h('span', null, nameWrap, row.label);
+      const tokStr = typeof row.tokens === 'number' ? `${row.tokens.toLocaleString()} tokens` : 'Not available';
+      h('span', 'sp-breakdown-val', item, `${tokStr} · ${row.pct}%`);
+    }
+
     // 3. Biggest item row (shown only when data exists)
     const big = vm.biggest?.[0];
     if (ready && big && big.tokens > 0) {
@@ -213,46 +344,47 @@ export function ContextView(parent, { actions }) {
       show(bigRow, false);
     }
 
-    // 4. Usage section with exactly two rows (5h & Weekly)
+    // 4. Usage section with two separate rows (Session & Weekly)
     const limits = vm.limits || [];
     const session = limits.find(l => l.id === '5h' || l.key === '5h' || l.key === 'session' || l.label === '5h' || l.label?.toLowerCase().includes('session'));
     const weekly = limits.find(l => l.id === 'weekly' || l.key === 'weekly' || l.label?.toLowerCase().includes('weekly'));
     let hasUsage = false;
 
-    if (session) {
-      const sPct = session.percent !== null && session.percent !== undefined
-        ? formatPercent(session.percent)?.text
-        : (session.remaining !== undefined && session.remaining !== null ? `${session.remaining} left` : null);
-      const sReset = formatReset(session.resetsAt) || (session.resetIn ? `resets in ${session.resetIn}` : null);
-      const parts = [sPct, sReset].filter(Boolean);
-      if (parts.length) {
-        const label = (session.label && session.label !== 'Session' && session.label !== 'Session (5h)') ? session.label : '5h';
-        setText(sessionRow, `${label} ${parts.join(' · ')}`);
-        show(sessionRow, true);
-        hasUsage = true;
-      } else {
-        show(sessionRow, false);
+    const renderUsageBarRow = (rowEl, labelText, limitObj) => {
+      rowEl.textContent = '';
+      if (!limitObj) {
+        show(rowEl, false);
+        return;
       }
-    } else {
-      show(sessionRow, false);
-    }
+      const pct = typeof limitObj.percent === 'number' && Number.isFinite(limitObj.percent)
+        ? Math.round(limitObj.percent)
+        : null;
+      const resetStr = formatClockReset(limitObj.resetsAt) || formatReset(limitObj.resetsAt) || (limitObj.resetIn ? `resets in ${limitObj.resetIn}` : null);
+      if (pct === null && !resetStr) {
+        show(rowEl, false);
+        return;
+      }
+      h('span', 'u-label', rowEl, labelText);
+      if (pct !== null) {
+        const track = h('div', 'u-bar-track', rowEl);
+        const fill = h('div', 'u-bar-fill', track);
+        fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+        const b = usageState(pct);
+        const cls = b === 'green' ? 'ok' : b === 'amber' ? 'warn' : 'danger';
+        fill.classList.add(`solid-${cls}`);
+        h('span', `u-pct ${cls}`, rowEl, `${pct}%`);
+      } else {
+        h('span', 'u-pct neutral', rowEl, 'Not available');
+      }
+      if (resetStr) {
+        h('span', 'u-reset', rowEl, resetStr);
+      }
+      show(rowEl, true);
+      hasUsage = true;
+    };
 
-    if (weekly) {
-      const wPct = weekly.percent !== null && weekly.percent !== undefined
-        ? formatPercent(weekly.percent)?.text
-        : (weekly.remaining !== undefined && weekly.remaining !== null ? `${weekly.remaining} left` : null);
-      const wReset = formatReset(weekly.resetsAt) || (weekly.resetIn ? `resets in ${weekly.resetIn}` : null);
-      const parts = [wPct, wReset].filter(Boolean);
-      if (parts.length) {
-        setText(weeklyRow, `Weekly ${parts.join(' · ')}`);
-        show(weeklyRow, true);
-        hasUsage = true;
-      } else {
-        show(weeklyRow, false);
-      }
-    } else {
-      show(weeklyRow, false);
-    }
+    renderUsageBarRow(sessionRow, 'Session', session);
+    renderUsageBarRow(weeklyRow, 'Weekly', weekly);
 
     show(usageSec, hasUsage);
 
