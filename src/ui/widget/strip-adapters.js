@@ -76,13 +76,13 @@ export function claudeAdapter(viewState = {}, _settings = {}) {
     if (typeof viewState.usedTokens === 'number' && Number.isFinite(viewState.usedTokens)) {
       context = {
         used: viewState.usedTokens,
-        limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : 200000,
+        limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : undefined,
         source: 'estimated'
       };
     } else {
       context = {
         used: 0,
-        limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : 200000,
+        limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : undefined,
         source: 'estimated'
       };
     }

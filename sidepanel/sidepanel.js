@@ -33,6 +33,7 @@ const DEFAULT_FEATURES = Object.freeze({
   countdown: true,           // Feature 1: default ON
   alerts: true,              // Feature 2: default ON
   newChatSuggestion: true,   // Feature 3: default ON
+  handoffSuggestion: true,   // Smart Capsule handoff suggestion at 80%+
   biggestItem: false,        // Feature 4: default OFF until verified
   usageHistory: false,       // Feature 5: default OFF until verified
   preSendEstimate: false,    // Feature 6: default OFF until verified
@@ -82,6 +83,7 @@ function normalizeSettings(raw) {
       countdown: bool(feat.countdown, DEFAULT_FEATURES.countdown),
       alerts: alertsVal,
       newChatSuggestion: bool(feat.newChatSuggestion, DEFAULT_FEATURES.newChatSuggestion),
+      handoffSuggestion: bool(feat.handoffSuggestion, DEFAULT_FEATURES.handoffSuggestion),
       biggestItem: bool(feat.biggestItem, DEFAULT_FEATURES.biggestItem),
       usageHistory: bool(feat.usageHistory, DEFAULT_FEATURES.usageHistory),
       preSendEstimate: bool(feat.preSendEstimate, DEFAULT_FEATURES.preSendEstimate),
@@ -352,6 +354,8 @@ function toWidgetState(s, opts = {}) {
   } : {};
 
   const isLowerBound = s.completeness?.isLowerBound ?? (!authoritative && Boolean(s.completeness?.domIsPartial));
+  const selectorHealth = opts.selectorHealth || null;
+  const isBroken = selectorHealth?.status === 'BROKEN' && usedTokens === 0 && !(s.tokens?.contextMessages?.length > 0);
 
   const vm = {
     provider,
@@ -359,11 +363,13 @@ function toWidgetState(s, opts = {}) {
     model,
     modelFamily,
     plan: tier ? tier.charAt(0).toUpperCase() + tier.slice(1) : null,
-    usedTokens,
-    contextLimit,
-    remainingTokens: contextLimit ? Math.max(0, contextLimit - usedTokens) : null,
-    percentage,
-    limitStatus: contextLimit ? (s.model?.limitStatus === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED') : 'UNKNOWN',
+    usedTokens: isBroken ? null : usedTokens,
+    contextLimit: isBroken ? null : contextLimit,
+    remainingTokens: (!isBroken && contextLimit) ? Math.max(0, contextLimit - usedTokens) : null,
+    percentage: isBroken ? null : percentage,
+    limitStatus: (!isBroken && contextLimit) ? (s.model?.limitStatus === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED') : 'UNKNOWN',
+    limitEvidenceType: (!isBroken && contextLimit) ? (s.limit?.evidenceType || (s.model?.limitStatus === 'VERIFIED' ? 'OBSERVED' : 'ESTIMATED')) : 'UNKNOWN',
+    selectorHealth,
     confidence,
     confidenceLevel: s.confidence?.level || 'LOW',
     evidence: (s.confidence?.factors || []).map(f => ({ ok: f.type === 'positive', text: f.text })),
@@ -1179,6 +1185,237 @@ function connectPanel({ tabs, tabId, onState, onDisconnect = () => {} }) {
 }
 
 
+  // --- src/features/diagnostics/diagnostics-export.js ---
+  /**
+ * AI Context Monitor - Diagnostics Export (No Chat Content)
+ *
+ * Builds a sanitized JSON bug-report bundle containing runtime metadata,
+ * model/plan/limit provenance, selector health, and the last 20 non-content errors.
+ * Never includes message text, capsule/skill bodies, titles, file names, or URLs
+ * with query strings or conversation IDs.
+ */
+
+const MAX_ERRORS = 20;
+
+/**
+ * Extracts a safe browser version string from a User-Agent without extra host details.
+ * @param {string} [ua]
+ * @returns {string}
+ */
+function parseBrowserVersion(ua = typeof navigator !== 'undefined' ? navigator.userAgent : '') {
+  const s = String(ua || '');
+  const m = s.match(/(Edg|Chrome|Chromium|Firefox)\/([\d.]+)/);
+  return m ? `${m[1]}/${m[2]}` : 'unknown';
+}
+
+/**
+ * Classifies a page URL into a generic route type without exposing IDs or query strings.
+ * @param {string} [url]
+ * @returns {string}
+ */
+function classifyRouteType(url) {
+  if (!url || typeof url !== 'string') return 'unknown';
+  let u;
+  try {
+    u = new URL(url);
+  } catch (_) {
+    return 'unknown';
+  }
+  const host = u.hostname.toLowerCase();
+  const path = u.pathname || '/';
+  const hash = u.hash || '';
+
+  if (host === 'chatgpt.com' || host === 'chat.openai.com' || host.endsWith('.chatgpt.com')) {
+    if (/^\/g\/[^/]+\/c\/[^/]+/i.test(path)) return 'custom_gpt_chat';
+    if (/^\/g\/[^/]+/i.test(path)) return 'custom_gpt';
+    if (/^\/c\/[^/]+/i.test(path)) return 'chat';
+    if (path === '/' || path === '') return 'new_chat';
+    return 'other';
+  }
+
+  if (host === 'claude.ai' || host.endsWith('.claude.ai')) {
+    if (/^#settings/i.test(hash) || /^\/settings/i.test(path)) return 'settings';
+    if (/^\/chat\/[^/]+/i.test(path)) return 'chat';
+    if (/^\/new(?:\/|$)/i.test(path)) return 'new_chat';
+    if (path === '/' || path === '') return 'home';
+    return 'other';
+  }
+
+  if (host === 'gemini.google.com' || host.endsWith('.gemini.google.com')) {
+    if (/^\/app\/[^/]+/i.test(path)) return 'chat';
+    if (/^\/(?:app|u\/\d+\/app)(?:\/|$)/i.test(path)) return 'new_chat';
+    if (path === '/' || path === '') return 'home';
+    return 'other';
+  }
+
+  return 'unsupported';
+}
+
+/**
+ * Strips URLs, query strings, and potential IDs from an error record.
+ * @param {Object|string} err
+ * @returns {{ code: string, source: string, message: string, at: string|null }}
+ */
+function sanitizeDiagnosticsError(err) {
+  if (!err) return { code: 'UNKNOWN', source: 'unknown', message: 'Unknown error', at: null };
+  const raw = typeof err === 'string' ? { message: err } : err;
+  const cleanMsg = String(raw.message || raw.code || 'Error')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/\?[a-z0-9_=&%-]+/gi, '')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f-]{27,}\b/gi, '[id]')
+    .slice(0, 160);
+  return {
+    code: String(raw.code || 'ERROR').slice(0, 48),
+    source: String(raw.source || 'runtime').slice(0, 48),
+    message: cleanMsg,
+    at: raw.at ? String(raw.at) : null
+  };
+}
+
+/**
+ * Normalizes limit source to one of EXACT, OBSERVED, ESTIMATED, UNKNOWN.
+ * @param {string|null|undefined} raw
+ * @returns {'EXACT'|'OBSERVED'|'ESTIMATED'|'UNKNOWN'}
+ */
+function normalizeLimitSource(raw) {
+  const up = String(raw || '').toUpperCase();
+  if (up === 'EXACT' || up === 'OBSERVED' || up === 'ESTIMATED' || up === 'UNKNOWN') return up;
+  return 'UNKNOWN';
+}
+
+/**
+ * Builds a content-free diagnostics bundle suitable for JSON export.
+ * @param {Object} [input]
+ * @returns {Object}
+ */
+function buildDiagnosticsReport(input = {}) {
+  const diag = input.diagnostics || {};
+  const vm = input.vm || {};
+  const rawErrors = Array.isArray(input.errors)
+    ? input.errors
+    : (Array.isArray(diag.errors) ? diag.errors : []);
+
+  const modelId = diag.model?.id || vm.model || 'Unknown';
+  const modelFamily = diag.model?.family || vm.modelFamily || null;
+  const planTier = diag.plan?.tier || vm.plan || 'unknown';
+  const limitSource = normalizeLimitSource(
+    input.limitSource ||
+    diag.limit?.evidenceType ||
+    diag.accuracy?.limit ||
+    (vm.limitStatus === 'VERIFIED' || vm.limitStatus === 'OBSERVED' ? 'OBSERVED' : null)
+  );
+
+  return {
+    schemaVersion: 1,
+    note: 'Contains no chat content.',
+    exportedAt: input.exportedAt || new Date().toISOString(),
+    extensionVersion: String(input.extensionVersion || diag.version || '1.1.0'),
+    browserVersion: parseBrowserVersion(input.browserVersion),
+    provider: String(input.provider || diag.provider || vm.provider || 'Unknown'),
+    routeType: input.routeType || classifyRouteType(input.url),
+    model: {
+      id: String(modelId),
+      family: modelFamily ? String(modelFamily) : null
+    },
+    plan: {
+      tier: String(planTier)
+    },
+    limitSource,
+    selectorHealth: input.selectorHealth || diag.selectorHealth || 'not available',
+    recentErrors: rawErrors.slice(-MAX_ERRORS).map(sanitizeDiagnosticsError)
+  };
+}
+
+
+  // --- src/features/handoff/handoff-suggestion.js ---
+  /**
+ * AI Context Monitor - Smart Handoff Suggestion (80%+ Usage)
+ *
+ * Suggests creating a Capsule when a chat reaches >= 80% of an EXACT or OBSERVED
+ * context window. Dismissing hides the suggestion for that chat until usage drops
+ * below 80% and rises again.
+ */
+
+const HANDOFF_DISMISS_KEY = 'handoff_dismissed';
+const MAX_DISMISSED_CHATS = 200;
+
+/**
+ * Pure predicate determining whether the handoff suggestion should be shown.
+ * @param {{
+ *   percentage: number|null|undefined,
+ *   limitEvidenceType: string|null|undefined,
+ *   enabled?: boolean,
+ *   dismissed?: boolean
+ * }} params
+ * @returns {boolean}
+ */
+function shouldShowHandoffSuggestion({ percentage, limitEvidenceType, enabled = true, dismissed = false } = {}) {
+  if (!enabled || dismissed) return false;
+  if (limitEvidenceType !== 'EXACT' && limitEvidenceType !== 'OBSERVED') return false;
+  if (typeof percentage !== 'number' || !Number.isFinite(percentage)) return false;
+  return percentage >= 80;
+}
+
+/**
+ * Reads the dismissed-chats map from storage.
+ * @param {{ get: Function }} area
+ * @returns {Promise<Record<string, { dismissedAt: number }>>}
+ */
+async function readDismissedHandoffs(area) {
+  if (!area || typeof area.get !== 'function') return {};
+  try {
+    const res = await area.get(HANDOFF_DISMISS_KEY);
+    const map = res?.[HANDOFF_DISMISS_KEY];
+    return map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+/**
+ * Records a dismissal for `chatId` in storage.
+ * @param {{ get: Function, set: Function }} area
+ * @param {string} chatId
+ * @param {number} [now]
+ */
+async function dismissHandoffSuggestion(area, chatId, now = Date.now()) {
+  if (!area || typeof area.set !== 'function' || !chatId) return {};
+  const map = await readDismissedHandoffs(area);
+  const next = { ...map, [chatId]: { dismissedAt: now } };
+  const keys = Object.keys(next);
+  if (keys.length > MAX_DISMISSED_CHATS) {
+    keys.sort((a, b) => (next[b]?.dismissedAt || 0) - (next[a]?.dismissedAt || 0));
+    const trimmed = Object.fromEntries(keys.slice(0, MAX_DISMISSED_CHATS).map(k => [k, next[k]]));
+    await area.set({ [HANDOFF_DISMISS_KEY]: trimmed });
+    return trimmed;
+  }
+  await area.set({ [HANDOFF_DISMISS_KEY]: next });
+  return next;
+}
+
+/**
+ * Clears a chat's dismissal if usage drops strictly below 80%, allowing re-triggering later.
+ * @param {{ get: Function, set: Function }} area
+ * @param {string} chatId
+ * @param {number|null|undefined} percentage
+ * @returns {Promise<boolean>} true if currently dismissed, false otherwise
+ */
+async function reconcileHandoffDismissal(area, chatId, percentage) {
+  if (!chatId) return false;
+  const map = await readDismissedHandoffs(area);
+  if (!map[chatId]) return false;
+  if (typeof percentage === 'number' && Number.isFinite(percentage) && percentage < 80) {
+    const next = { ...map };
+    delete next[chatId];
+    if (area && typeof area.set === 'function') {
+      await area.set({ [HANDOFF_DISMISS_KEY]: next }).catch(() => {});
+    }
+    return false;
+  }
+  return true;
+}
+
+
   // --- src/ui/shared/formatters.js ---
   /**
  * Context Monitor - Pure UI Formatters & Thresholds
@@ -1900,7 +2137,7 @@ const STYLES = `
   .settings input { flex: none; accent-color: var(--accent); }
 
   /* Glance Strip & Detail Drawer */
-  .glance-container { display: flex; flex-direction: column; width: 100%; max-width: 768px; margin: 0 auto 6px; box-sizing: border-box; }
+  .glance-container { display: flex; flex-direction: column; width: 100%; max-width: 768px; margin: 0 auto 2px; box-sizing: border-box; }
 
   .detail-drawer {
     width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
@@ -1939,12 +2176,12 @@ const STYLES = `
   /* Strip Box (Usage Panel) - Matches main chat page background cleanly with no gap */
   .strip-box {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between;
-    width: 100%; min-height: 40px; padding: 8px 14px 6px;
-    background: var(--acm-composer-bg, var(--bg));
+    width: 100%; min-height: 30px; padding: 4px 12px;
+    background: var(--acm-composer-bg, transparent);
     border: none;
     border-radius: 10px;
     user-select: none; box-sizing: border-box; color: var(--acm-composer-text, var(--text));
-    gap: 12px; position: relative; z-index: 30;
+    gap: 10px; position: relative; z-index: 30;
   }
   .strip-weekly-wrap {
     display: inline-flex; align-items: center; gap: 8px; margin-left: 12px;
@@ -1982,6 +2219,7 @@ const STYLES = `
   .strip-dot.seg-sys { background: var(--s3); }
   .strip-fresh-note {
     font-size: 11.5px; color: var(--muted); line-height: 1.4;
+    width: 100%; text-align: center; white-space: nowrap;
   }
 
   /* Bottom row / right elements */
@@ -2081,26 +2319,108 @@ const STYLES = `
   .draft-estimate { display: inline-flex; align-items: center; font-size: 11px; color: var(--muted); padding: 2px 8px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); margin-bottom: 4px; width: fit-content; }
   .visible-only-badge { font-size: 10px; color: var(--muted); margin-left: 4px; font-weight: normal; }
 
-  /* Context breakdown hover popover (~220px wide) */
+  /* Context Monitor popover (Level 2) */
   .acm-popover {
     position: absolute;
     bottom: calc(100% + 8px);
     right: 0;
-    width: 220px;
+    width: min(336px, calc(100vw - 24px));
+    max-height: min(460px, calc(100vh - 96px));
+    overflow-y: auto;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
+    border-radius: 10px;
+    padding: 12px;
     z-index: 2147483100;
     color: var(--text);
     font-size: 11.5px;
     box-sizing: border-box;
     pointer-events: auto;
+    box-shadow: var(--shadow);
   }
   .acm-popover.flip-below {
     bottom: auto;
     top: calc(100% + 8px);
   }
+  .ctx-mini-bar {
+    width: 24px; height: 3px; border-radius: 999px; background: var(--track);
+    overflow: hidden; flex: none; margin-left: 4px;
+  }
+  .ctx-mini-fill { display: block; height: 100%; width: 0%; border-radius: inherit; background: var(--good); transition: width 150ms ease; }
+  .ctx-mini-fill.warn { background: var(--warn); }
+  .ctx-mini-fill.danger { background: var(--danger); }
+  .ctx-mini-fill.neutral { background: var(--muted); opacity: 0.5; }
+
+  .cm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .cm-title-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .cm-title { font-weight: 700; font-size: 12px; color: var(--text); }
+  .cm-badge {
+    font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .cm-badge.ok { color: var(--good); border-color: rgba(34, 197, 94, 0.35); }
+  .cm-badge.warn { color: var(--warn-text); border-color: rgba(245, 158, 11, 0.4); }
+  .cm-badge.danger { color: var(--danger); border-color: rgba(239, 68, 68, 0.45); }
+  .cm-head-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+  .cm-action-btn {
+    padding: 2px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
+    color: var(--muted); border: 1px solid var(--border); background: transparent;
+  }
+  .cm-action-btn:hover { color: var(--text); background: var(--hover); }
+  .cm-close-btn { width: 22px; height: 22px; display: grid; place-items: center; border-radius: 5px; color: var(--muted); }
+  .cm-close-btn:hover { color: var(--text); background: var(--hover); }
+
+  .cm-overview {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; margin-bottom: 10px;
+  }
+  .cm-hero-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .cm-pct-big { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1; }
+  .cm-pct-big.ok { color: var(--good); }
+  .cm-pct-big.warn { color: var(--warn-text); }
+  .cm-pct-big.danger { color: var(--danger); }
+  .cm-pct-big.neutral { color: var(--muted); }
+  .cm-stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px; }
+  .cm-stat { display: flex; flex-direction: column; gap: 1px; }
+  .cm-stat-label { font-size: 10px; color: var(--muted); }
+  .cm-stat-val { font-size: 11px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .cm-seg-bar { display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: var(--track); gap: 1px; }
+  .cm-seg { height: 100%; min-width: 2px; transition: width 150ms ease; }
+  .cm-seg-avail { height: 100%; background: var(--track); flex: 1; }
+
+  .cm-cat-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .cm-cat-item { border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+  .cm-cat-btn {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; text-align: left; color: var(--text); font-size: 11px;
+  }
+  .cm-cat-btn:hover { background: var(--hover); }
+  .cm-cat-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  .cm-cat-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .cm-cat-name { font-weight: 600; color: var(--text); }
+  .cm-cat-right { display: inline-flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; flex: none; }
+  .cm-cat-tok { color: var(--muted); font-size: 10.5px; }
+  .cm-cat-pct { font-weight: 600; color: var(--text); min-width: 28px; text-align: right; }
+  .cm-cat-chev { color: var(--muted); font-size: 10px; }
+  .cm-cat-detail { padding: 6px 8px 8px 22px; font-size: 10.5px; color: var(--muted); line-height: 1.4; border-top: 1px solid var(--border); }
+  .cm-cat-meta { margin-top: 4px; color: var(--text); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+
+  .cm-rem-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg);
+    font-size: 11px;
+  }
+  .cm-rem-label { color: var(--muted); }
+  .cm-rem-val { font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .cm-warn-banner {
+    margin-top: 8px; padding: 7px 9px; border-radius: 7px; font-size: 11px; line-height: 1.35;
+    border: 1px solid var(--border);
+  }
+  .cm-warn-banner.warn { color: var(--warn-text); border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.08); }
+  .cm-warn-banner.danger { color: var(--danger); border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.08); }
+  .cm-warn-banner.neutral { color: var(--muted); background: var(--bg); }
+  .drawer-quotas { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); }
+  .drawer-history-empty { font-size: 11px; color: var(--muted); }
   .acm-popover-title {
     font-weight: 700;
     font-size: 11.5px;
@@ -2209,6 +2529,48 @@ const STYLES = `
   .sp-breakdown-name { display: inline-flex; align-items: center; gap: 8px; color: var(--text); }
   .sp-breakdown-val { color: var(--muted); font-variant-numeric: tabular-nums; }
   .sp-footer-updated { font-size: 11px; color: var(--muted); padding: 8px 16px; border-top: 1px solid var(--border); }
+
+  /* Side Panel Card Dashboard Layout */
+  .sp-cards { display: flex; flex-direction: column; gap: 10px; padding: 12px; }
+  .sp-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .sp-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sp-card-label { font-size: 11px; font-weight: 600; color: var(--muted); }
+  .sp-card-sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .sp-hero-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .sp-hero-left { font-size: 22px; font-weight: 700; color: var(--text); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; line-height: 1.15; }
+  .sp-pct-pill {
+    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 6px;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+    background: rgba(34, 197, 94, 0.14); color: var(--good); border: 1px solid rgba(34, 197, 94, 0.28);
+  }
+  .sp-pct-pill.warn { background: rgba(245, 158, 11, 0.14); color: var(--warn-text); border-color: rgba(245, 158, 11, 0.28); }
+  .sp-pct-pill.danger { background: rgba(239, 68, 68, 0.14); color: var(--danger); border-color: rgba(239, 68, 68, 0.28); }
+  .sp-chart-box {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; min-height: 56px; display: flex; flex-direction: column; justify-content: center;
+  }
+  .sp-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .sp-card-foot .ok { color: var(--good); font-weight: 600; }
+  .sp-bar-list { display: flex; flex-direction: column; gap: 10px; }
+  .sp-bar-item { display: flex; flex-direction: column; gap: 4px; }
+  .sp-bar-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+  .sp-bar-name { color: var(--text); font-weight: 500; }
+  .sp-bar-val { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .sp-bar-track { height: 5px; border-radius: 999px; background: var(--track); overflow: hidden; }
+  .sp-bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s ease; }
+  .sp-bar-fill.seg-user { background: var(--s2); }
+  .sp-bar-fill.seg-asst { background: var(--s1); }
+  .sp-bar-fill.seg-sys { background: var(--s3); }
+  .sp-info-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .sp-info-cell {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; min-width: 0;
+  }
+  .sp-info-cell .k { font-size: 10.5px; color: var(--muted); display: block; }
+  .sp-info-cell .v { font-size: 12px; font-weight: 600; color: var(--text); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 
   .hide { display: none !important; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
@@ -2698,64 +3060,40 @@ function CapsulePanel(parent, ctx) {
 
   // --- src/ui/sidepanel/context-view.js ---
   /**
- * Context Monitor - Simplified Context view
+ * Context Monitor - Side Panel Context View
  *
- * Answers two questions:
- * 1. Can I keep going in this chat?
- * 2. When do I hit the limit, and when does it reset?
- *
- * Structure:
- * - Header: "Context 96K / 200K · est." + small model caption + Gear button
- * - Stacked bar with legend: You 4% | Claude & tools 55% | System & memory 41%
- *   Tooltip on "System & memory": system prompt, memory, tool definitions
- * - "Biggest item: <name> · <tokens>" row (shown only when data exists)
- * - Usage section with exactly two rows:
- *   Session 67% · resets 7:20 PM
- *   Weekly 7% · resets in 1d 8h
- * - Dev view (growth sparkline, diagnostics, exact raw numbers; hidden by default, toggled by gear)
- * - Footer: Copy diagnostics & Refresh buttons (confidence score removed)
+ * 3-card dashboard layout:
+ * 1. Context Window + growth sparkline + remaining / used tokens & pace
+ * 2. Breakdown bar graphs (System & memory, You, Provider & tools) + Biggest item + Hidden context
+ * 3. Usage & Info (Session/Weekly quotas, Model/Plan/Source/Turns grid, Save Capsule, Dev diagnostics)
  */
 
 
 
 
-
-const SP_RING_R = 58;
-const SP_RING_C = 2 * Math.PI * SP_RING_R;
 
 /**
  * Builds a scrolling `.body` and a `.foot` under `parent`.
  * @param {HTMLElement} parent
  * @param {{ actions: { refresh: () => any, copyDiagnostics: () => any, exportChat: (format: string) => any, saveAsCapsule: () => any },
- *   settings: { display: { compact: boolean } } }} opts
+ *   settings?: Object, storage?: Object }} opts
  * @returns {{ el: HTMLElement, foot: HTMLElement, update: (vm: Object) => void, setSettings: (s: Object) => void }}
  */
-function ContextView(parent, { actions }) {
+function ContextView(parent, { settings = null, storage = null, actions }) {
   let devOpen = false;
-  let pinned = false;
+  let currentSettings = settings;
+  let currentChatId = null;
+  let handoffSeq = 0;
 
   const el = h('div', 'body', parent);
 
-  // --- Side Panel Header ("Context", Back arrow in breakdown, Pin, Close) ---
+  // --- Side Panel Header ("Context", Close) ---
   const spHeader = h('div', 'sp-header', el);
   const spHeadLeft = h('div', 'sp-header-left', spHeader);
-  const backBtn = h('button', 'ib hide', spHeadLeft, '←');
-  backBtn.type = 'button';
-  backBtn.setAttribute('aria-label', 'Back to Context ring');
-  const spTitle = h('span', 'sp-header-title', spHeadLeft, 'Context');
+  h('span', 'sp-header-title', spHeadLeft, 'Context');
+  const modelCaption = h('span', 'model-caption', spHeadLeft);
 
   const spHeadActions = h('div', 'sp-header-actions', spHeader);
-  const pinBtn = h('button', 'ib', spHeadActions, '📌');
-  pinBtn.type = 'button';
-  pinBtn.title = 'Pin view';
-  pinBtn.setAttribute('aria-label', 'Pin panel');
-  pinBtn.setAttribute('aria-pressed', 'false');
-  pinBtn.addEventListener('click', () => {
-    pinned = !pinned;
-    pinBtn.setAttribute('aria-pressed', String(pinned));
-    pinBtn.style.opacity = pinned ? '1' : '0.6';
-  });
-
   const closeBtn = h('button', 'ib', spHeadActions, '✕');
   closeBtn.type = 'button';
   closeBtn.title = 'Close panel';
@@ -2764,116 +3102,30 @@ function ContextView(parent, { actions }) {
     try { window.close(); } catch (_) {}
   });
 
-  // --- Default View: Circular Progress Ring ---
-  const ringView = h('div', 'sp-ring-view', el);
-  const ringBtn = h('button', 'sp-ring-btn', ringView);
-  ringBtn.type = 'button';
-  ringBtn.setAttribute('aria-label', 'Context usage ring: click for breakdown');
+  const cardsWrap = h('div', 'sp-cards', el);
 
-  const NS = 'http://www.w3.org/2000/svg';
-  const spSvg = document.createElementNS(NS, 'svg');
-  spSvg.setAttribute('class', 'sp-ring-svg');
-  spSvg.setAttribute('viewBox', '0 0 144 144');
-  spSvg.setAttribute('aria-hidden', 'true');
-  const spTrack = document.createElementNS(NS, 'circle');
-  spTrack.setAttribute('class', 'sp-ring-track');
-  spTrack.setAttribute('cx', '72');
-  spTrack.setAttribute('cy', '72');
-  spTrack.setAttribute('r', String(SP_RING_R));
-  spSvg.appendChild(spTrack);
-
-  const spArc = document.createElementNS(NS, 'circle');
-  spArc.setAttribute('class', 'sp-ring-arc ok');
-  spArc.setAttribute('cx', '72');
-  spArc.setAttribute('cy', '72');
-  spArc.setAttribute('r', String(SP_RING_R));
-  spArc.setAttribute('stroke-dasharray', String(SP_RING_C));
-  spArc.setAttribute('stroke-dashoffset', String(SP_RING_C));
-  spSvg.appendChild(spArc);
-  ringBtn.appendChild(spSvg);
-
-  const ringCenter = h('span', 'sp-ring-center', ringBtn, '0%');
-  const ringPrimary = h('div', 'sp-ring-primary', ringView, 'Not available');
-  const ringSecondary = h('div', 'sp-ring-secondary', ringView, '0% used');
-  const ringFreshNote = h('div', 'strip-fresh-note hide', ringView, 'Usage will be calculated after your next message.');
-
-  // --- Breakdown View (opened by clicking the ring) ---
-  const breakdownWrap = h('div', 'hide', el);
-  const hero = h('div', 'hero', breakdownWrap);
-
-  const topRow = h('div', 'drawer-header', hero);
-  const titleBox = h('div', 'top', topRow);
-  const titleEl = h('span', 'drawer-title', titleBox, 'Context —');
-  const modelCaption = h('span', 'model-caption', titleBox);
-  const gearBtn = iconButton(topRow, ICONS.gear, 'Developer diagnostics');
-  gearBtn.b.classList.add('drawer-gear');
-  gearBtn.b.setAttribute('aria-expanded', 'false');
-
-  const bdHero = h('div', 'sp-breakdown-hero', hero);
-  const bdPct = h('span', 'sp-breakdown-pct', bdHero, '0%');
-  const bdLeft = h('span', 'sp-breakdown-left', bdHero, 'Not available');
-
-  // Save card when chat is full (>= 85%)
-  const saveCard = h('div', 'card warn hide', hero);
+  // Smart handoff card at >= 80% on EXACT/OBSERVED limits
+  const saveCard = h('div', 'card warn hide', cardsWrap);
   const saveText = h('div', 't', saveCard);
   h('div', 'm', saveCard, 'Save it as a Capsule, then insert it in a new chat to keep going.');
-  textButton(h('div', 'btns', saveCard), 'Save as Capsule', () => actions.saveAsCapsule());
+  const saveBtns = h('div', 'btns', saveCard);
+  textButton(saveBtns, 'Make Capsule', () => actions.saveAsCapsule());
+  textButton(saveBtns, 'Dismiss', async () => {
+    show(saveCard, false);
+    if (storage && currentChatId) {
+      await dismissHandoffSuggestion(storage, currentChatId).catch(() => {});
+    }
+  });
 
-  // One stacked bar (no circles in this view)
-  const stackBar = h('div', 'stack-bar', hero);
-  stackBar.setAttribute('role', 'progressbar');
-  stackBar.setAttribute('aria-label', 'Context distribution');
-  const segUser = h('span', 'seg seg-user', stackBar);
-  const segAsst = h('span', 'seg seg-asst', stackBar);
-  const segSys = h('span', 'seg seg-sys', stackBar);
+  // --- Card 1: Context Window + Growth Chart ---
+  const cardCtx = h('div', 'sp-card', cardsWrap);
+  const ctxHead = h('div', 'sp-card-head', cardCtx);
+  h('span', 'sp-card-label', ctxHead, 'Context Window');
+  const pctPill = h('span', 'sp-pct-pill', ctxHead, '0% used');
+  const heroRow = h('div', 'sp-hero-row', cardCtx);
+  const heroLeft = h('div', 'sp-hero-left', heroRow, 'Not available');
 
-  // Three rows: colored dot + label + raw token count + percentage
-  const bdList = h('div', 'sp-breakdown-list', hero);
-
-  // Compatibility legend refs
-  const legend = h('div', 'drawer-legend hide', hero);
-  const legUser = h('span', null, legend);
-  h('span', 'sep', legend, '|');
-  const legAsst = h('span', null, legend);
-  h('span', 'sep', legend, '|');
-  const legSys = h('span', null, legend);
-  const sysTip = 'System prompt, memory, tool definitions';
-  legSys.dataset.tip = sysTip;
-  legSys.title = sysTip;
-
-  const warnLine = h('div', 'line warn hide', hero);
-  warnLine.setAttribute('role', 'status');
-
-  // --- Main Content: Biggest Item & Usage ---
-  const mainSec = h('div', 'drawer-main', breakdownWrap);
-  mainSec.style.cssText = 'padding: 0 16px 12px;';
-
-  // "Biggest item: <name> · <tokens>" row (shown only when data exists)
-  const bigRow = h('div', 'drawer-row biggest-row hide', mainSec);
-  h('span', 'k', bigRow, 'Biggest item:');
-  const bigVal = h('span', 'v', bigRow);
-
-  // Usage section with two separate rows (Session & Weekly)
-  const usageSec = h('div', 'drawer-usage hide', mainSec);
-  const sessionRow = h('div', 'drawer-row usage-row hide', usageSec);
-  const weeklyRow = h('div', 'drawer-row usage-row hide', usageSec);
-
-  const updatedFooter = h('div', 'sp-footer-updated', breakdownWrap, 'Updated —');
-
-  const setBreakdownMode = (open) => {
-    show(ringView, !open);
-    show(breakdownWrap, open);
-    show(backBtn, open);
-    setText(spTitle, open ? 'Context breakdown' : 'Context');
-  };
-  ringBtn.addEventListener('click', () => setBreakdownMode(true));
-  backBtn.addEventListener('click', () => setBreakdownMode(false));
-
-  // --- Developer View (Hidden by default, opened by gear icon) ---
-  const devView = h('div', 'dev-view hide', mainSec);
-  h('div', 'sec-title', devView, 'Developer Diagnostics & Growth');
-
-  // Growth sparkline
+  const chartBox = h('div', 'sp-chart-box', cardCtx);
   const spark = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   spark.setAttribute('viewBox', '0 0 200 40');
   spark.setAttribute('preserveAspectRatio', 'none');
@@ -2881,26 +3133,72 @@ function ContextView(parent, { actions }) {
   spark.setAttribute('role', 'img');
   const sparkLine = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
   spark.appendChild(sparkLine);
-  devView.appendChild(spark);
-  const growthText = h('div', 'fine', devView);
+  chartBox.appendChild(spark);
+  const growthText = h('div', 'fine', chartBox, 'Appears after a few messages.');
 
-  // Raw numbers
+  const ctxFoot = h('div', 'sp-card-foot', cardCtx);
+  const tokensFoot = h('span', null, ctxFoot, '0 tokens');
+  const msgsFoot = h('span', 'ok', ctxFoot, '');
+  const ringFreshNote = h('div', 'fine hide', cardCtx, 'Usage will be calculated after your next message.');
+  const warnLine = h('div', 'line warn hide', cardCtx);
+  warnLine.setAttribute('role', 'status');
+
+  // --- Card 2: Breakdown (Bar graphs + Biggest item + Hidden context) ---
+  const cardBd = h('div', 'sp-card', cardsWrap);
+  const bdHead = h('div', 'sp-card-head', cardBd);
+  h('span', 'sp-card-label', bdHead, 'Breakdown');
+  const shareSub = h('span', 'sp-card-sub', bdHead, 'Share of window');
+  const bdList = h('div', 'sp-bar-list', cardBd);
+
+  const bigRow = h('div', 'drawer-row biggest-row hide', cardBd);
+  h('span', 'k', bigRow, 'Biggest item');
+  const bigVal = h('span', 'v', bigRow);
+
+  const hiddenRow = h('div', 'drawer-row hide', cardBd);
+  h('span', 'k', hiddenRow, 'Hidden context');
+  const hiddenVal = h('span', 'v', hiddenRow);
+
+  // --- Card 3: Usage & Info + Diagnostics ---
+  const cardInfo = h('div', 'sp-card', cardsWrap);
+  const infoHead = h('div', 'sp-card-head', cardInfo);
+  h('span', 'sp-card-label', infoHead, 'Usage & Info');
+  const gearBtn = iconButton(infoHead, ICONS.gear, 'Developer diagnostics');
+  gearBtn.b.classList.add('drawer-gear');
+  gearBtn.b.setAttribute('aria-expanded', 'false');
+
+  const usageSec = h('div', 'drawer-usage hide', cardInfo);
+  usageSec.style.cssText = 'border-top:0;padding-top:0;margin-top:0;';
+  const sessionRow = h('div', 'drawer-row usage-row hide', usageSec);
+  const weeklyRow = h('div', 'drawer-row usage-row hide', usageSec);
+
+  const infoGrid = h('div', 'sp-info-grid', cardInfo);
+  const mkCell = (label) => {
+    const c = h('div', 'sp-info-cell', infoGrid);
+    h('span', 'k', c, label);
+    return h('span', 'v', c, '—');
+  };
+  const cellModel = mkCell('Model');
+  const cellPlan = mkCell('Plan');
+  const cellSource = mkCell('Source');
+  const cellTurns = mkCell('Turns');
+
+  textButton(cardInfo, 'Save Capsule', () => actions.saveAsCapsule(), 'btn primary');
+
+  // --- Developer View (Hidden by default, opened by gear icon) ---
+  const devView = h('div', 'dev-view hide', cardInfo);
   h('div', 'sec-title', devView, 'Exact Raw Counts');
   const rawRows = RowList(devView);
 
-  // Export chat buttons
   h('div', 'sec-title', devView, 'Export Chat');
   const exportBtns = h('div', 'btns', devView);
   for (const [label, format] of [['📄 Markdown', 'md'], ['📝 Text', 'txt'], ['🧾 JSON', 'json']]) {
     textButton(exportBtns, label).addEventListener('click', () => actions.exportChat(format));
   }
 
-  // Diagnostics metadata
   h('div', 'sec-title', devView, 'Diagnostics');
   const diagRows = RowList(devView);
   const evidence = h('ul', 'evidence', devView);
 
-  // Toggle Dev View
   gearBtn.b.addEventListener('click', () => {
     devOpen = !devOpen;
     show(devView, devOpen);
@@ -2911,6 +3209,8 @@ function ContextView(parent, { actions }) {
   const foot = h('div', 'foot', parent);
   const footNote = h('span', 'fine', foot, 'Context Monitor');
   footNote.style.flex = '1';
+  const updatedFooter = h('span', 'fine', foot, '');
+  updatedFooter.style.marginRight = '4px';
   const copyBtn = iconButton(foot, ICONS.copy, 'Copy diagnostics');
   const refreshBtn = iconButton(foot, ICONS.refresh, 'Refresh');
 
@@ -2942,22 +3242,25 @@ function ContextView(parent, { actions }) {
 
   /** Update view with latest view state */
   function update(vm) {
-    const ready = Boolean(vm) && vm.ready !== false;
+    if (vm?.selectorHealth?.status === 'BROKEN') {
+      setText(heroLeft, 'Reading failed');
+      setText(pctPill, 'UNKNOWN');
+      pctPill.className = 'sp-pct-pill warn';
+      setText(tokensFoot, 'Refresh the page to retry.');
+      setText(msgsFoot, '');
+      show(ringFreshNote, false);
+      setText(warnLine, 'Reading failed. Refresh the page to retry.');
+      show(warnLine, true);
+      show(saveCard, false);
+      return;
+    }
 
-    // 1. Header: "Context 96K / 200K · est."
+    const ready = Boolean(vm) && vm.ready !== false;
     const used = ready ? formatTokens(vm.usedTokens) : null;
     const limit = ready ? formatTokens(vm.contextLimit) : null;
-    const est = ready && vm.limitStatus !== 'VERIFIED' ? ' · est.' : '';
-    const titleStr = ready && used
-      ? (limit ? `Context ${used} / ${limit}${est}` : `Context ${used}${est}`)
-      : 'Context —';
-    setText(titleEl, titleStr);
-
-    // Small model caption
     const modelStr = [vm.model, vm.modelFamily].filter(Boolean).join(' · ');
     setText(modelCaption, modelStr ? `(${modelStr})` : '');
 
-    // Warning
     if (vm.warning) {
       setText(warnLine, vm.warning);
       show(warnLine, true);
@@ -2965,85 +3268,105 @@ function ContextView(parent, { actions }) {
       show(warnLine, false);
     }
 
-    // Save Capsule card at >= 80%
-    const full = ready && vm.percentage !== null && alertLevel(vm.percentage) >= 80;
-    show(saveCard, full);
-    if (full) setText(saveText, `💡 This chat is ${vm.percentage}% full`);
+    // Smart handoff suggestion at >= 80% on EXACT/OBSERVED limits
+    currentChatId = vm.conversationId || null;
+    const seq = ++handoffSeq;
+    const handoffEnabled = currentSettings?.features?.handoffSuggestion !== false;
+    const syncHandoffCard = (dismissed) => {
+      if (seq !== handoffSeq) return;
+      const showCard = ready && shouldShowHandoffSuggestion({
+        percentage: vm.percentage,
+        limitEvidenceType: vm.limitEvidenceType,
+        enabled: handoffEnabled,
+        dismissed
+      });
+      show(saveCard, showCard);
+      if (showCard) setText(saveText, `This chat is ${Math.round(vm.percentage)}% full`);
+    };
+    if (ready && currentChatId && storage) {
+      reconcileHandoffDismissal(storage, currentChatId, vm.percentage)
+        .then((dismissed) => syncHandoffCard(dismissed))
+        .catch(() => syncHandoffCard(false));
+    } else {
+      syncHandoffCard(false);
+    }
 
-    // 1b. Update Default Ring View & Breakdown View header
-    const pctNum = ready && typeof vm.percentage === 'number' && Number.isFinite(vm.percentage)
-      ? Math.round(vm.percentage)
-      : 0;
+    const hasPct = ready && typeof vm.percentage === 'number' && Number.isFinite(vm.percentage);
+    const pctNum = hasPct ? Math.round(vm.percentage) : null;
     const isFreshChat = !ready || ((vm.usedTokens || 0) === 0 && (vm.turns || 0) === 0);
     const remTokens = ready && typeof vm.remainingTokens === 'number' ? formatTokens(vm.remainingTokens) : null;
-    const stBand = usageState(pctNum);
-    const arcClass = stBand === 'green' ? 'ok' : stBand === 'amber' ? 'warn' : 'danger';
+    const stBand = pctNum !== null ? usageState(pctNum) : 'green';
+    const pillTone = stBand === 'green' ? '' : stBand === 'amber' ? ' warn' : ' danger';
 
-    setText(ringCenter, `${pctNum}%`);
-    spArc.setAttribute('stroke-dashoffset', String(SP_RING_C * (1 - Math.min(100, Math.max(0, pctNum)) / 100)));
-    spArc.className.baseVal = `sp-ring-arc ${arcClass}`;
+    setText(pctPill, pctNum !== null ? `${pctNum}% used` : 'UNKNOWN');
+    pctPill.className = `sp-pct-pill${pillTone}`;
 
     if (isFreshChat) {
-      setText(ringPrimary, remTokens ? `${remTokens} tokens left` : 'Ready');
-      setText(ringSecondary, '0% used');
+      setText(heroLeft, remTokens ? `${remTokens} left` : 'Ready');
+      setText(tokensFoot, limit ? `0 / ${limit} tokens` : '0 tokens');
+      setText(msgsFoot, '');
       show(ringFreshNote, true);
     } else {
-      const remLabel = remTokens ? `${remTokens} tokens left` : 'Not available';
+      setText(heroLeft, remTokens ? `${remTokens} left` : (used ? `${used} used` : 'Not available'));
+      setText(tokensFoot, used ? (limit ? `${used} / ${limit} tokens` : `${used} tokens · est.`) : 'Not available');
       const paceStr = typeof vm.exchangesLeft === 'number' && Number.isFinite(vm.exchangesLeft)
-        ? ` · About ${vm.exchangesLeft} messages left at this pace`
+        ? `~${vm.exchangesLeft} msgs left`
         : '';
-      setText(ringPrimary, remLabel);
-      setText(ringSecondary, `${pctNum}% used${paceStr}`);
+      setText(msgsFoot, paceStr);
       show(ringFreshNote, false);
     }
 
-    setText(bdPct, `${pctNum}%`);
-    setText(bdLeft, remTokens ? `${remTokens} tokens left` : 'Not available');
     const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    setText(updatedFooter, `Updated ${nowTime}`);
+    setText(updatedFooter, nowTime);
 
-    // 2. Stacked Bar, Breakdown Rows & Legend
+    // Card 2: Breakdown bars
     const st = vm.stats || { user: 0, assistant: 0, hidden: 0 };
-    const totalLimit = vm.contextLimit || 200000;
-    const youPct = totalLimit > 0 ? Math.round(((st.user || 0) / totalLimit) * 100) : 0;
-    const asstPct = totalLimit > 0 ? Math.round(((st.assistant || 0) / totalLimit) * 100) : 0;
-    const sysPct = totalLimit > 0 ? Math.round(((st.hidden || 0) / totalLimit) * 100) : 0;
+    const totalLimit = (typeof vm.contextLimit === 'number' && Number.isFinite(vm.contextLimit) && vm.contextLimit > 0) ? vm.contextLimit : null;
+    setText(shareSub, totalLimit ? `Share of ${formatTokens(totalLimit)}` : 'Token share');
 
-    segUser.style.width = `${youPct}%`;
-    segAsst.style.width = `${asstPct}%`;
-    segSys.style.width = `${sysPct}%`;
-
-    setText(legUser, `You ${youPct}%`);
-    setText(legAsst, `${vm.provider || 'Assistant'} & tools ${asstPct}%`);
-    setText(legSys, `System & memory ${sysPct}%`);
+    const youPct = totalLimit ? Math.round(((st.user || 0) / totalLimit) * 100) : null;
+    const asstPct = totalLimit ? Math.round(((st.assistant || 0) / totalLimit) * 100) : null;
+    const sysPct = totalLimit ? Math.round(((st.hidden || 0) / totalLimit) * 100) : null;
 
     bdList.textContent = '';
     const bdRowsData = [
+      { label: 'System & memory', tokens: st.hidden, pct: sysPct, seg: 'seg-sys' },
       { label: 'You', tokens: st.user, pct: youPct, seg: 'seg-user' },
-      { label: `${vm.provider || 'Assistant'} & tools`, tokens: st.assistant, pct: asstPct, seg: 'seg-asst' },
-      { label: 'System & memory', tokens: st.hidden, pct: sysPct, seg: 'seg-sys' }
+      { label: `${vm.provider || 'Assistant'} & tools`, tokens: st.assistant, pct: asstPct, seg: 'seg-asst' }
     ];
     for (const row of bdRowsData) {
-      const item = h('div', 'sp-breakdown-item', bdList);
-      const nameWrap = h('span', 'sp-breakdown-name', item);
-      h('span', `strip-dot ${row.seg}`, nameWrap);
-      h('span', null, nameWrap, row.label);
-      const tokStr = typeof row.tokens === 'number' ? `${row.tokens.toLocaleString()} tokens` : 'Not available';
-      h('span', 'sp-breakdown-val', item, `${tokStr} · ${row.pct}%`);
+      const item = h('div', 'sp-bar-item', bdList);
+      const head = h('div', 'sp-bar-head', item);
+      h('span', 'sp-bar-name', head, row.label);
+      const tokStr = typeof row.tokens === 'number' ? formatTokens(row.tokens) : 'N/A';
+      h('span', 'sp-bar-val', head, row.pct !== null ? `${row.pct}% · ${tokStr}` : tokStr);
+      const track = h('div', 'sp-bar-track', item);
+      const fill = h('div', `sp-bar-fill ${row.seg}`, track);
+      fill.style.width = `${Math.min(100, Math.max(0, row.pct ?? 0))}%`;
     }
 
-    // 3. Biggest item row (shown only when data exists)
+    // Biggest item row
     const big = vm.biggest?.[0];
     if (ready && big && big.tokens > 0) {
       const role = big.role === 'user' ? 'You' : (vm.provider || 'Assistant');
-      const name = `${role} (#${big.turn})`;
-      setText(bigVal, `${name} · ${formatTokens(big.tokens)}`);
+      setText(bigVal, `${role} (#${big.turn}) · ${formatTokens(big.tokens)}`);
       show(bigRow, true);
     } else {
       show(bigRow, false);
     }
 
-    // 4. Usage section with two separate rows (Session & Weekly)
+    // Hidden context items summary
+    const hiddenItems = Array.isArray(vm.hiddenItems) ? vm.hiddenItems : [];
+    if (ready && hiddenItems.length > 0) {
+      const counted = hiddenItems.filter(i => i.note !== 'not counted');
+      const totalH = counted.reduce((s, i) => s + (i.tokens || 0), 0);
+      setText(hiddenVal, `${hiddenItems.length} item(s) · ${formatTokens(totalH) || '0'}`);
+      show(hiddenRow, true);
+    } else {
+      show(hiddenRow, false);
+    }
+
+    // Card 3: Usage & Info
     const limits = vm.limits || [];
     const session = limits.find(l => l.id === '5h' || l.key === '5h' || l.key === 'session' || l.label === '5h' || l.label?.toLowerCase().includes('session'));
     const weekly = limits.find(l => l.id === 'weekly' || l.key === 'weekly' || l.label?.toLowerCase().includes('weekly'));
@@ -3058,25 +3381,18 @@ function ContextView(parent, { actions }) {
       const pct = typeof limitObj.percent === 'number' && Number.isFinite(limitObj.percent)
         ? Math.round(limitObj.percent)
         : null;
-      const resetStr = formatClockReset(limitObj.resetsAt) || formatReset(limitObj.resetsAt) || (limitObj.resetIn ? `resets in ${limitObj.resetIn}` : null);
-      if (pct === null && !resetStr) {
-        show(rowEl, false);
-        return;
-      }
-      h('span', 'u-label', rowEl, labelText);
+
+      h('span', 'k', rowEl, labelText);
+      const right = h('span', 'v', rowEl);
       if (pct !== null) {
-        const track = h('div', 'u-bar-track', rowEl);
-        const fill = h('div', 'u-bar-fill', track);
-        fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-        const b = usageState(pct);
-        const cls = b === 'green' ? 'ok' : b === 'amber' ? 'warn' : 'danger';
-        fill.classList.add(`solid-${cls}`);
-        h('span', `u-pct ${cls}`, rowEl, `${pct}%`);
+        const isEst = Boolean(limitObj.estimated);
+        const resetStr = limitObj.resetsAt
+          ? (labelText === 'Session' ? formatClockReset(limitObj.resetsAt) : formatReset(limitObj.resetsAt, Date.now(), { relative: true }))
+          : null;
+        const parts = [`${pct}%`, resetStr, isEst ? 'est.' : null].filter(Boolean);
+        setText(right, parts.join(' · '));
       } else {
-        h('span', 'u-pct neutral', rowEl, 'Not available');
-      }
-      if (resetStr) {
-        h('span', 'u-reset', rowEl, resetStr);
+        setText(right, limitObj.note || 'Not available');
       }
       show(rowEl, true);
       hasUsage = true;
@@ -3084,10 +3400,14 @@ function ContextView(parent, { actions }) {
 
     renderUsageBarRow(sessionRow, 'Session', session);
     renderUsageBarRow(weeklyRow, 'Weekly', weekly);
-
     show(usageSec, hasUsage);
 
-    // 5. Dev View details (growth, exact raw numbers, diagnostics)
+    setText(cellModel, vm.model || 'Unknown');
+    setText(cellPlan, vm.plan || 'Unknown');
+    setText(cellSource, vm.source || '—');
+    setText(cellTurns, ready ? String(vm.turns ?? 0) : '—');
+
+    // Sparkline & Dev diagnostics
     renderSpark(vm, ready);
 
     const numExact = (n) => (n !== null && n !== undefined ? n.toLocaleString() : 'Unknown');
@@ -3120,7 +3440,7 @@ function ContextView(parent, { actions }) {
     }
   }
 
-  return { el, foot, update, setSettings(_s) {} };
+  return { el, foot, update, setSettings(s) { currentSettings = s; } };
 }
 
 
@@ -3139,7 +3459,7 @@ function ContextView(parent, { actions }) {
  * @param {{ storage: Object }} opts chrome.storage.local (or a fake)
  * @returns {{ el: HTMLElement, update: (settings: Object) => void }} `update` shows the stored settings
  */
-function SettingsView(parent, { storage }) {
+function SettingsView(parent, { storage, onExportDiagnostics = null }) {
   const el = h('div', 'body settings', parent);
   const inputs = [];
   // One write at a time: each read-modify-write starts from the previous one's result
@@ -3175,6 +3495,7 @@ function SettingsView(parent, { storage }) {
   check(f, 'Reset countdown (live updates every 60s)', s => s.features.countdown, v => ({ features: { countdown: v } }));
   check(f, 'Threshold alerts at 80% with hysteresis', s => s.features.alerts, v => ({ features: { alerts: v }, context: { alerts: v } }));
   check(f, 'Suggest new chat in drawer at 80%+ context', s => s.features.newChatSuggestion, v => ({ features: { newChatSuggestion: v } }));
+  check(f, 'Smart Capsule handoff suggestion at 80%+', s => s.features.handoffSuggestion, v => ({ features: { handoffSuggestion: v } }));
   check(f, 'Show biggest item in drawer', s => s.features.biggestItem, v => ({ features: { biggestItem: v } }));
   check(f, 'Record usage history and sparkline', s => s.features.usageHistory, v => ({ features: { usageHistory: v } }));
   check(f, 'Pre-send draft token estimate', s => s.features.preSendEstimate, v => ({ features: { preSendEstimate: v } }));
@@ -3191,6 +3512,13 @@ function SettingsView(parent, { storage }) {
   for (const t of ['auto', 'dark', 'light']) radio(d, 'theme', t, `Theme: ${t}`, s => s.display.theme, v => ({ display: { theme: v } }));
   check(d, 'Compact numbers (61.3K)', s => s.display.compact, v => ({ display: { compact: v } }));
   check(d, 'Usage % next to chats in the sidebar', s => s.display.badges, v => ({ display: { badges: v } }));
+
+  const diag = group('Diagnostics');
+  const exportDiagBtn = textButton(diag, 'Export diagnostics (JSON)', async () => {
+    if (typeof onExportDiagnostics === 'function') await onExportDiagnostics();
+  });
+  exportDiagBtn.style.marginTop = '4px';
+  h('div', 'fine', diag, 'Contains no chat content.');
 
   const r = group('Reset');
   const resetBtn = textButton(r, 'Reset all settings to defaults', async () => {
@@ -3214,6 +3542,7 @@ function SettingsView(parent, { storage }) {
  * panel channel. Capsules, Skills and Settings are read from chrome.storage.local directly.
  * Built into sidepanel/sidepanel.js by scripts/build.js (one IIFE: no top-level await, hence the wrapper).
  */
+
 
 
 
@@ -3276,7 +3605,7 @@ function SettingsView(parent, { storage }) {
     return [t.id, b];
   }));
   const empty = h('div', 'empty', root);
-  const ctxView = ContextView(root, { settings, actions: {
+  const ctxView = ContextView(root, { settings, storage, actions: {
     refresh: () => link?.call('refresh'),
     copyDiagnostics: async () => {
       try {
@@ -3296,19 +3625,30 @@ function SettingsView(parent, { storage }) {
   } });
   const caps = CapsulePanel(root, { kind: 'capsule', storage, page, toast, reveal: () => select('capsules') });
   const skills = CapsulePanel(root, { kind: 'skill', storage, page, toast, reveal: () => select('skills') });
-  const settingsView = SettingsView(root, { storage });
+  const settingsView = SettingsView(root, {
+    storage,
+    onExportDiagnostics: async () => {
+      let diagnostics = null;
+      try {
+        if (link) diagnostics = await link.call('diagnostics');
+      } catch (_) {}
+      const report = buildDiagnosticsReport({
+        extensionVersion: chrome?.runtime?.getManifest?.()?.version || '1.1.0',
+        provider: link?.page?.provider || vm?.provider || 'Unknown',
+        url: tabInfo.url,
+        vm,
+        diagnostics
+      });
+      download(root, 'ai-context-monitor-diagnostics', 'json', JSON.stringify(report, null, 2), 'application/json');
+      toast('Diagnostics exported (no chat content)');
+    }
+  });
 
   const refreshTabVisibility = async () => {
     try {
-      const data = await storage.get([CAPSULES_KEY, SKILLS_KEY]);
-      const hasCapsules = Array.isArray(data?.[CAPSULES_KEY]) && data[CAPSULES_KEY].length > 0;
-      const hasSkills = Array.isArray(data?.[SKILLS_KEY]) && data[SKILLS_KEY].length > 0;
-      show(tabBtns.capsules, hasCapsules);
-      show(tabBtns.skills, hasSkills);
-      if ((active === 'capsules' && !hasCapsules) || (active === 'skills' && !hasSkills)) {
-        active = 'context';
-        render();
-      }
+      await storage.get([CAPSULES_KEY, SKILLS_KEY]);
+      show(tabBtns.capsules, true);
+      show(tabBtns.skills, true);
     } catch (_) {}
   };
   refreshTabVisibility();

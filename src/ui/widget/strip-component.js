@@ -23,6 +23,7 @@ import { formatBiggestItemDisplay, scrollToItem } from '../../features/biggest-i
 import { generateSparklinePath } from '../../features/history/history.js';
 import { formatPreSendEstimate } from '../../features/pre-send/pre-send.js';
 import { buildCheckpointMarkdown, downloadMarkdownFile } from '../../features/checkpoint/checkpoint-export.js';
+import { buildContextMonitorModel } from './context-monitor-model.js';
 
 const RING_R = 9;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_R; // ~56.55
@@ -41,6 +42,7 @@ export class StripComponent {
     this._hoverTimer = null;
     this._ctxHoverTimer = null;
     this._ctxPinned = false;
+    this._expandedCategories = new Set();
     this._limitLeaveTimer = null;
     this._ringLimit = null;
     this._pinnedOpen = false;
@@ -128,6 +130,10 @@ export class StripComponent {
     this.dSparklinePath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     sSvg.appendChild(this.dSparklinePath);
     this.dSparklineBox.appendChild(sSvg);
+    this.dHistoryEmpty = h('div', 'drawer-row drawer-history-empty hide', this.drawer, 'Usage history: Not available yet (collects as you chat)');
+
+    // Separate Session & Weekly Quotas summary (never combined with context window)
+    this.dQuotasRow = h('div', 'drawer-quotas hide', this.drawer);
 
     // Usage details section in drawer
     this.dUsage = h('div', 'drawer-usage hide', this.drawer);
@@ -235,8 +241,11 @@ export class StripComponent {
     this.ringCenterWrap = h('div', 'ctx-ring-center-wrap hide', this.ctxRingWrap);
     this.ringCenterText = h('span', 'ctx-ring-center-text', this.ringCenterWrap, '—');
 
-    // Percentage directly beside the circle
+    // Percentage directly beside the circle + Level 1 mini usage bar
     this.ctxVal = h('span', 'ctx-pct', this.ctxRingWrap, '—');
+    this.ctxMiniBar = h('span', 'ctx-mini-bar', this.ctxRingWrap);
+    this.ctxMiniBar.setAttribute('aria-hidden', 'true');
+    this.ctxMiniFill = h('span', 'ctx-mini-fill', this.ctxMiniBar);
 
     // Three-dot menu (⋯) at far right with dynamic upward/downward placement
     this.menuWrap = h('div', 'ext-menu-wrap', this.stripRight);
@@ -433,62 +442,135 @@ export class StripComponent {
   }
 
   /**
-   * Renders the hover popover for context breakdown:
-   * Rows: System, Hidden, You / Provider, divider, Total (~X / 200K)
+   * Level 2: Interactive Context Monitor Popover.
+   * Shows Context Overview (Used/Max/Remaining + segmented bar), Expandable Categories,
+   * Remaining Capacity, and Warning State.
    */
   _renderCtxHoverPopover() {
     const data = this._data;
     if (!data) return;
-    const ctx = data.context || {};
-    const bk = data.breakdown || {};
-    const ringLimit = ctx.limit || (typeof this._ringLimit === 'number' ? this._ringLimit : null);
-    const used = ctx.used;
-    const isApprox = ctx.approx === true || ctx.source === 'estimated';
+    const model = buildContextMonitorModel(data);
+    const fmtTok = (v) => (typeof v === 'number' && Number.isFinite(v)
+      ? (formatTokens(v, { approx: model.isApprox }) || '0')
+      : 'N/A');
 
     this.ctxPopover.textContent = '';
-    h('div', 'acm-popover-title', this.ctxPopover, 'Context breakdown');
 
-    const uTokens = bk.user ?? 0;
-    const aTokens = bk.assistant ?? 0;
-    const sTokens = bk.system ?? 0;
-    const hTokens = bk.hidden ?? 0;
+    // Header
+    const head = h('div', 'cm-head', this.ctxPopover);
+    const titleWrap = h('div', 'cm-title-wrap', head);
+    h('span', 'cm-title', titleWrap, 'Context Monitor');
+    const badge = h('span', `cm-badge ${model.warning.tone}`, titleWrap, model.warning.label);
+    badge.title = 'Current context window threshold state';
 
-    const fmtPctOrTokens = (tokens) => {
-      if (ringLimit && Number.isFinite(ringLimit) && ringLimit > 0) {
-        return `${Math.round((tokens / ringLimit) * 100)}%`;
-      }
-      if (tokens > 0) {
-        return formatTokens(tokens) || '0';
-      }
-      return '0%';
+    const actions = h('div', 'cm-head-actions', head);
+    const detailBtn = h('button', 'cm-action-btn', actions, 'Details');
+    detailBtn.type = 'button';
+    detailBtn.title = 'Open detailed context dashboard';
+    detailBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._ctxPinned = false;
+      show(this.ctxPopover, false);
+      this.ringBtn.setAttribute('aria-expanded', 'false');
+      this._toggleDrawer(true);
+    });
+
+    const closeBtn = h('button', 'cm-close-btn', actions, '✕');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Close Context Monitor');
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._ctxPinned = false;
+      show(this.ctxPopover, false);
+      this.ringBtn.setAttribute('aria-expanded', 'false');
+    });
+
+    // A. Context Overview
+    const overview = h('div', 'cm-overview', this.ctxPopover);
+    const heroRow = h('div', 'cm-hero-row', overview);
+    const pctText = model.percent !== null ? `${model.percent}%` : 'N/A';
+    h('span', `cm-pct-big ${model.warning.tone}`, heroRow, pctText);
+    const capNote = model.model ? `${model.provider} · ${model.model}` : model.provider;
+    h('span', 'cm-stat-label', heroRow, capNote);
+
+    const statsGrid = h('div', 'cm-stats-grid', overview);
+    const addStat = (label, val, tip) => {
+      const box = h('div', 'cm-stat', statsGrid);
+      const l = h('span', 'cm-stat-label', box, label);
+      if (tip) l.title = tip;
+      h('span', 'cm-stat-val', box, val);
     };
+    addStat('Used', fmtTok(model.used), model.isApprox ? 'Approximate token count' : 'Measured token count');
+    addStat('Maximum', model.limit ? formatTokens(model.limit) : 'Unknown', 'Published model context window');
+    addStat('Remaining', fmtTok(model.remaining), 'Available capacity before context limit');
 
-    // Row 1: System
-    const rSys = h('div', 'acm-popover-row', this.ctxPopover);
-    h('span', 'acm-popover-label', rSys, 'System');
-    h('span', 'acm-popover-val', rSys, fmtPctOrTokens(sTokens));
+    const segBar = h('div', 'cm-seg-bar', overview);
+    segBar.setAttribute('role', 'img');
+    segBar.setAttribute('aria-label', model.percent !== null ? `Context usage ${model.percent}%` : 'Context capacity unknown');
+    for (const cat of model.categories) {
+      if (cat.barPercent <= 0) continue;
+      const seg = h('span', 'cm-seg', segBar);
+      seg.style.width = `${cat.barPercent.toFixed(2)}%`;
+      seg.style.background = cat.colorVar;
+      seg.title = `${cat.label}: ${fmtTok(cat.tokens)} (${cat.percent ?? 0}%)`;
+    }
+    const availSeg = h('span', 'cm-seg-avail', segBar);
+    if (model.availableBarPercent > 0) {
+      availSeg.style.width = `${model.availableBarPercent.toFixed(2)}%`;
+      availSeg.title = `Available: ${fmtTok(model.remaining)}`;
+    }
 
-    // Row 2: Hidden
-    const rHid = h('div', 'acm-popover-row', this.ctxPopover);
-    h('span', 'acm-popover-label', rHid, 'Hidden');
-    h('span', 'acm-popover-val', rHid, hTokens > 0 ? fmtPctOrTokens(hTokens) : '0%');
+    // B. Expandable Category Breakdown
+    if (model.categories.length > 0) {
+      const catList = h('div', 'cm-cat-list', this.ctxPopover);
+      for (const cat of model.categories) {
+        const isExpanded = this._expandedCategories.has(cat.key);
+        const item = h('div', 'cm-cat-item', catList);
+        const btn = h('button', 'cm-cat-btn', item);
+        btn.type = 'button';
+        btn.setAttribute('aria-expanded', String(isExpanded));
 
-    // Row 3: You / Provider (Claude / Gemini / etc.)
-    const prov = data.provider || 'AI';
-    const rYouAsst = h('div', 'acm-popover-row', this.ctxPopover);
-    h('span', 'acm-popover-label', rYouAsst, `You / ${prov}`);
-    const combinedTokens = uTokens + aTokens;
-    h('span', 'acm-popover-val', rYouAsst, fmtPctOrTokens(combinedTokens));
+        const left = h('span', 'cm-cat-left', btn);
+        const dot = h('span', 'cm-cat-dot', left);
+        dot.style.background = cat.colorVar;
+        h('span', 'cm-cat-name', left, cat.label);
 
-    // Divider line
-    h('div', 'acm-popover-divider', this.ctxPopover);
+        const right = h('span', 'cm-cat-right', btn);
+        h('span', 'cm-cat-tok', right, fmtTok(cat.tokens));
+        h('span', 'cm-cat-pct', right, cat.percent !== null ? `${cat.percent}%` : '—');
+        h('span', 'cm-cat-chev', right, isExpanded ? '▾' : '▸');
 
-    // Row 4: Total (~X / 200K)
-    const rTotal = h('div', 'acm-popover-row acm-popover-total', this.ctxPopover);
-    h('span', 'acm-popover-label', rTotal, 'Total');
-    const usedFmt = formatTokens(used, { approx: isApprox }) || '0';
-    const limitFmt = ringLimit ? formatTokens(ringLimit) : 'N/A';
-    h('span', 'acm-popover-val', rTotal, `~${usedFmt} / ${limitFmt}`);
+        const detail = h('div', `cm-cat-detail${isExpanded ? '' : ' hide'}`, item);
+        h('div', null, detail, cat.description);
+        const shareText = cat.percent !== null
+          ? `${fmtTok(cat.tokens)} tokens · ${cat.percent}% of context window`
+          : `${fmtTok(cat.tokens)} tokens`;
+        h('div', 'cm-cat-meta', detail, shareText);
+
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const next = !this._expandedCategories.has(cat.key);
+          if (next) this._expandedCategories.add(cat.key);
+          else this._expandedCategories.delete(cat.key);
+          btn.setAttribute('aria-expanded', String(next));
+          show(detail, next);
+          const chev = btn.querySelector('.cm-cat-chev');
+          if (chev) chev.textContent = next ? '▾' : '▸';
+        });
+      }
+    }
+
+    // C. Remaining Capacity & Warning
+    const remCard = h('div', 'cm-rem-card', this.ctxPopover);
+    h('span', 'cm-rem-label', remCard, 'Remaining capacity');
+    const remText = model.hasReliableCapacity
+      ? `${fmtTok(model.remaining)} (${model.remainingPercent}%)`
+      : 'Unknown';
+    h('span', 'cm-rem-val', remCard, remText);
+
+    if (model.warning.message) {
+      h('div', `cm-warn-banner ${model.warning.tone}`, this.ctxPopover, model.warning.message);
+    }
   }
 
   /**
@@ -555,11 +637,30 @@ export class StripComponent {
     const rows = Array.isArray(data.rows) ? data.rows : [];
     const ctx = data.context || null;
 
+    if (data.selectorHealth?.status === 'BROKEN') {
+      this.strip.style.display = '';
+      this._countdown.stop();
+      if (this.stripMainRow) show(this.stripMainRow, true);
+      show(this.usageRowsWrap, false);
+      show(this.limitBtn, false);
+      show(this.ctxMsgs, false);
+      if (this.weeklyWrap) show(this.weeklyWrap, false);
+      if (this.ctxRow) show(this.ctxRow, true);
+      setText(this.ctxVal, 'UNKNOWN');
+      this.ringArc.setAttribute('stroke-dashoffset', String(RING_CIRCUMFERENCE));
+      if (this.freshNote) {
+        setText(this.freshNote, 'Reading failed. Refresh the page to retry.');
+        show(this.freshNote, true);
+      }
+      return;
+    }
+
     if (rows.length === 0 && (!ctx || ctx.used === undefined || ctx.used === null)) {
       this.strip.style.display = 'none';
       return;
     }
     this.strip.style.display = '';
+    if (this.freshNote) setText(this.freshNote, 'Chat with AI to calculate your usage...');
 
     const isChatGPT = data.provider === 'ChatGPT';
     const isClaude = data.provider === 'Claude';
@@ -667,6 +768,9 @@ export class StripComponent {
     if (this.breakdownRow) {
       this.breakdownRow.textContent = '';
       show(this.breakdownRow, false);
+    }
+    if (this.stripMainRow) {
+      show(this.stripMainRow, true);
     }
     if (this.freshNote) {
       show(this.freshNote, isFreshChat);
@@ -797,6 +901,14 @@ export class StripComponent {
       }
     }
 
+    if (this.ctxMiniFill) {
+      const miniModel = buildContextMonitorModel({ ...data, context: { ...ctx, limit: this._ringLimit } });
+      const nextWidth = miniModel.percent !== null ? `${miniModel.percent}%` : '0%';
+      const nextCls = `ctx-mini-fill ${miniModel.percent !== null ? miniModel.warning.tone : 'neutral'}`;
+      if (this.ctxMiniFill.style.width !== nextWidth) this.ctxMiniFill.style.width = nextWidth;
+      if (this.ctxMiniFill.className !== nextCls) this.ctxMiniFill.className = nextCls;
+    }
+
     // If popover is currently open, refresh its content
     if (!this.ctxPopover.classList.contains('hide')) {
       this._renderCtxHoverPopover();
@@ -875,11 +987,34 @@ export class StripComponent {
       if (dPath) {
         this.dSparklinePath.setAttribute('d', dPath);
         show(this.dSparklineBox, true);
+        if (this.dHistoryEmpty) show(this.dHistoryEmpty, false);
       } else {
         show(this.dSparklineBox, false);
+        if (this.dHistoryEmpty) show(this.dHistoryEmpty, true);
       }
     } else {
       show(this.dSparklineBox, false);
+      if (this.dHistoryEmpty) show(this.dHistoryEmpty, data.features?.usageHistory !== false);
+    }
+
+    if (this.dQuotasRow) {
+      const quotaRows = Array.isArray(data.rows) ? data.rows.filter(r => r && (typeof r.percent === 'number' || r.note)) : [];
+      const qSig = quotaRows.map(q => `${q.label}:${typeof q.percent === 'number' ? Math.round(q.percent) : q.note}`).join('|');
+      if (this.dQuotasRow.dataset.sig !== qSig) {
+        this.dQuotasRow.dataset.sig = qSig;
+        this.dQuotasRow.textContent = '';
+        if (quotaRows.length > 0) {
+          h('span', 'k', this.dQuotasRow, 'Quotas (separate from context):');
+          for (const q of quotaRows) {
+            const label = q.label === '5h' ? 'Session' : q.label;
+            const val = typeof q.percent === 'number' ? `${Math.round(q.percent)}%` : q.note;
+            h('span', null, this.dQuotasRow, `${label}: ${val}`);
+          }
+          show(this.dQuotasRow, true);
+        } else {
+          show(this.dQuotasRow, false);
+        }
+      }
     }
 
     show(this.dExportRow, Boolean(data.features?.checkpointExport));

@@ -107,6 +107,7 @@ export class ClaudeNavRail {
 
     this.listEl.addEventListener('keydown', (e) => this._handleKeyDown(e));
     root.addEventListener('wheel', (e) => this._handleWheel(e), { passive: false });
+    host.addEventListener('wheel', (e) => this._handleWheel(e), { passive: false });
 
     (this.doc.body || this.doc.documentElement)?.appendChild(host);
 
@@ -405,6 +406,7 @@ export class ClaudeNavRail {
     if (this.messages.length <= 1) return;
     if (Math.abs(e.deltaY) < 4) return;
     e.preventDefault();
+    e.stopPropagation();
     const dir = e.deltaY > 0 ? 1 : -1;
     const next = Math.max(0, Math.min(this.messages.length - 1, this.activeIndex + dir));
     if (next !== this.activeIndex) {
@@ -497,11 +499,14 @@ export class ClaudeNavRail {
       const scroller = this._findScrollContainer();
       if (scroller && this.messages.length > 1) {
         const ratio = index / (this.messages.length - 1);
-        const top = Math.round(ratio * Math.max(0, scroller.scrollHeight - scroller.clientHeight));
-        scroller.scrollTo?.({ top, behavior });
-        await new Promise((r) => setTimeout(r, 120));
-        this.refresh();
-        targetEl = this.messages[index]?.element;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const top = Math.round(ratio * Math.max(0, scroller.scrollHeight - scroller.clientHeight));
+          scroller.scrollTo?.({ top, behavior: 'auto' });
+          await new Promise((r) => setTimeout(r, 180));
+          this.refresh();
+          targetEl = this.messages[index]?.element;
+          if (targetEl && targetEl.isConnected !== false) break;
+        }
       }
     }
 
@@ -579,11 +584,20 @@ export class ClaudeNavRail {
     if (!this.root) return;
 
     if (this.detectionError || this.messages.length === 0) {
+      const path = String(this.win?.location?.pathname || '');
+      const isNewRoute = /^\/new(?:\/|$)/i.test(path);
+      if (this.host) {
+        this.host.style.display = this._routeVisible && !isNewRoute ? '' : 'none';
+      }
       this.listEl.textContent = '';
       this.statusEl.hidden = true;
-      this.fallbackEl.hidden = false;
+      this.fallbackEl.hidden = isNewRoute;
       this._hidePreview();
       return;
+    }
+
+    if (this.host && this._routeVisible) {
+      this.host.style.display = '';
     }
 
     this.fallbackEl.hidden = true;

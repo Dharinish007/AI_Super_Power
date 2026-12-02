@@ -5,6 +5,7 @@
 import { slugifyTitle, ExportDialog } from '../../src/ui/widget/export-dialog.js';
 import { StripComponent } from '../../src/ui/widget/strip-component.js';
 import { createParagraphBlock, createUnknownBlock } from '../../src/engine/export/types.js';
+import { renderPendingExport, EXPORT_STORAGE_KEY } from '../../export/export.js';
 
 // Minimal Mock DOM Node for headless testing of UI Dialog & StripComponent
 class MockElement {
@@ -116,7 +117,7 @@ class MockElement {
   }
 }
 
-export function runExportDialogTests() {
+export async function runExportDialogTests() {
   console.log('--- Running Export Dialog & UI Tests ---');
   let passed = 0;
   let failed = 0;
@@ -269,6 +270,111 @@ export function runExportDialogTests() {
       // Click event
       comp.dExport.b.dispatchEvent({ type: 'click', stopPropagation() {} });
       assert('clicking dExport button triggers onExportClick callback', exportClicked === true);
+    }
+
+    // Test D: Claude PDF handoff via chrome.storage.session + export/export.js
+    {
+      const sessionMap = new Map();
+      const mockSessionStorage = {
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) sessionMap.set(k, v);
+        },
+        async get(key) {
+          return { [key]: sessionMap.get(key) };
+        },
+        async remove(key) {
+          sessionMap.delete(key);
+        }
+      };
+
+      let sentMessage = null;
+      const origChrome = globalThis.chrome;
+      globalThis.chrome = {
+        runtime: {
+          sendMessage(msg, cb) {
+            sentMessage = msg;
+            mockSessionStorage.set({ [EXPORT_STORAGE_KEY]: { html: msg.payload.html, createdAt: Date.now() } })
+              .then(() => cb?.({ success: true }));
+          }
+        }
+      };
+
+      const claudeData = {
+        title: 'Claude Export Test',
+        provider: 'Claude',
+        model: 'claude-sonnet-5',
+        source: 'api',
+        messages: [{ role: 'user', blocks: [createParagraphBlock('Hello Claude')] }]
+      };
+      const claudeDialog = new ExportDialog({ data: claudeData, defaultFormat: 'pdf' });
+      claudeDialog.executeExport();
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert('Claude PDF export sends OPEN_EXPORT_TAB and stores HTML in session key',
+        sentMessage?.type === 'OPEN_EXPORT_TAB' &&
+        typeof sentMessage?.payload?.html === 'string' &&
+        sentMessage.payload.html.includes('Hello Claude') &&
+        !sentMessage.payload.html.includes('onclick="window.print()"') &&
+        sessionMap.has(EXPORT_STORAGE_KEY)
+      );
+
+      let printed = false;
+      const printBtn = new MockElement('button');
+      printBtn.classList.add('print-button');
+      const exportDoc = {
+        title: '',
+        head: new MockElement('head'),
+        body: new MockElement('body'),
+        getElementById: () => null,
+        querySelector: (sel) => (sel === '.print-button' ? printBtn : null),
+        importNode: (n) => n
+      };
+      const exportWin = {
+        print() { printed = true; },
+        DOMParser: class {
+          parseFromString(_html) {
+            return {
+              title: 'Claude Export Test',
+              head: { querySelectorAll: () => [new MockElement('style')] },
+              body: { childNodes: [new MockElement('main')] }
+            };
+          }
+        }
+      };
+
+      const renderRes = await renderPendingExport({
+        storage: mockSessionStorage,
+        doc: exportDoc,
+        win: exportWin
+      });
+      printBtn.dispatchEvent({ type: 'click' });
+
+      assert('export.js reads session key, renders HTML, clears key, and binds print button',
+        renderRes.ok === true &&
+        !sessionMap.has(EXPORT_STORAGE_KEY) &&
+        exportDoc.title === 'Claude Export Test' &&
+        printed === true
+      );
+
+      // Fallback to HTML download when chrome.runtime.sendMessage fails
+      let downloaded = false;
+      const prevCreate = globalThis.document.createElement;
+      globalThis.document.createElement = (tag) => {
+        const node = prevCreate(tag);
+        if (tag === 'a') node.click = () => { downloaded = true; };
+        return node;
+      };
+      globalThis.chrome = {
+        runtime: {
+          lastError: { message: 'tab blocked' },
+          sendMessage(_msg, cb) { cb?.(null); }
+        }
+      };
+      const fallbackDialog = new ExportDialog({ data: claudeData, defaultFormat: 'pdf' });
+      fallbackDialog.executeExport();
+      assert('Claude PDF export falls back to HTML download when tab handoff fails', downloaded === true);
+
+      globalThis.chrome = origChrome;
     }
 
   } finally {

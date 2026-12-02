@@ -20,7 +20,8 @@ const CLAUDE_CONV = '11111111-2222-4333-8444-555555555555';
 /** Minimal element: text, tag, attribute-selector matching for the adapters' selectors. */
 function el(tag, text, attrs = {}, parent = null) {
   const node = {
-    tagName: tag.toUpperCase(), textContent: text, attrs, parentElement: parent,
+    tagName: tag.toUpperCase(), nodeType: 1, textContent: text, attrs, parentElement: parent, childNodes: [],
+    getAttribute(k) { return attrs[k] ?? null; },
     matches(sel) { return sel.split(',').some(s => matchOne(node, s.trim())); },
     closest(sel) { for (let n = node; n; n = n.parentElement) if (n.matches(sel)) return n; return null; },
     querySelector(sel) { return (node.children || []).find(c => c.matches(sel)) || null; },
@@ -112,6 +113,7 @@ export async function runProvidersTests() {
       ClaudeProvider.isChatRoute(`https://claude.ai/chat/${CLAUDE_CONV}`) === true &&
       ClaudeProvider.isChatRoute('https://claude.ai/') === false &&
       ClaudeProvider.isChatRoute('https://claude.ai/settings') === false &&
+      ClaudeProvider.isChatRoute('https://claude.ai/new#settings/general') === false &&
       ClaudeProvider.isChatRoute('https://claude.ai/projects') === false);
     assert('Claude model keys: API slugs and selector text agree',
       claudeModelKey('claude-opus-5-5') === 'opus-5.5' && claudeModelKey('Opus 5.5') === 'opus-5.5' &&
@@ -622,6 +624,91 @@ export async function runProvidersTests() {
       const reply = el('div', 'Byte pair encoding merges', { class: 'font-claude-response' }, turn);
       const msgs = ClaudeProvider.extractMessages(doc([user, reply]));
       assert('Claude page reading: roles, text and streaming flag', msgs.length === 2 && msgs[0].role === 'user' && msgs[1].role === 'assistant' && msgs[1].isStreaming === true && msgs[0].isStreaming === false);
+    }
+
+    // ------------------------------------------------------------------ Claude & Gemini: old chat must not inflate 5h session estimate
+    {
+      const now = Date.now();
+      const threeDaysAgo = now - 3 * 24 * 3600 * 1000;
+      const oldMessages = [
+        { role: 'user', text: 'old prompt 1', tokens: 15000, createdAt: threeDaysAgo },
+        { role: 'assistant', text: 'old reply 1', tokens: 25000, createdAt: threeDaysAgo + 1000 },
+        { role: 'user', text: 'old prompt 2', tokens: 15000, createdAt: threeDaysAgo + 2000 },
+        { role: 'assistant', text: 'old reply 2', tokens: 25000, createdAt: threeDaysAgo + 3000 }
+      ];
+      const activeWindow = { startedAt: now - 3 * 3600 * 1000, resetsAt: now + 2 * 3600 * 1000, messageCount: 3, totalTokens: 12000 };
+
+      const oldWithActive = ClaudeProvider.resolveSessionWindow(oldMessages, 'claude-sonnet-5', now, activeWindow);
+      assert('Claude old chat with active 5h window does not count old tokens or hit 100%',
+        oldWithActive.limit.percent < 100 &&
+        oldWithActive.limit.percent === 20 &&
+        oldWithActive.window.totalTokens === 12000 &&
+        oldWithActive.window.messageCount === 3
+      );
+
+      const oldNoActive = ClaudeProvider.resolveSessionWindow(oldMessages, 'claude-sonnet-5', now, null);
+      assert('Claude old chat with no active 5h window returns 0% and null window',
+        oldNoActive.limit.percent === 0 &&
+        oldNoActive.window === null
+      );
+
+      const heavyRecent = [{ role: 'user', text: 'huge prompt', tokens: 200000, createdAt: now - 60000 }];
+      const capped = ClaudeProvider.resolveSessionWindow(heavyRecent, 'claude-sonnet-5', now, null);
+      assert('Claude estimated session percentage caps at 99% (never fakes 100% block)',
+        capped.limit.percent === 99
+      );
+
+      const gOldWithActive = GeminiProvider.resolveSessionWindow(oldMessages, 'gemini-3.5-flash', now, activeWindow);
+      assert('Gemini old chat with active 5h window does not count old tokens',
+        gOldWithActive.limit.percent < 100 &&
+        gOldWithActive.window.totalTokens === 12000
+      );
+    }
+
+    // ------------------------------------------------------------------ Claude export collection: API full branch + DOM partial fallback
+    {
+      const conv = claudeTree();
+      const apiCoordinator = Object.create(ProviderCoordinator.prototype);
+      apiCoordinator.provider = ClaudeProvider;
+      apiCoordinator._api = {
+        result: {
+          ...ClaudeProvider.normalizeConversation(conv),
+          rawConversation: conv
+        }
+      };
+      apiCoordinator.latestState = { modelRaw: conv.model };
+
+      const exported = apiCoordinator.buildExportData();
+      assert('Claude export via API uses full active branch in turn order (excludes abandoned branch)',
+        exported.source === 'api' &&
+        !exported.isPartial &&
+        exported.authoritativeTurnCount === 4 &&
+        exported.messages.length === 4 &&
+        exported.messages[0].role === 'user' &&
+        exported.messages[1].role === 'assistant' &&
+        exported.messages[2].role === 'user' &&
+        exported.messages[3].role === 'assistant' &&
+        JSON.stringify(exported.messages).indexOf('abandoned regenerated branch') === -1
+      );
+
+      const fallbackCoordinator = Object.create(ProviderCoordinator.prototype);
+      fallbackCoordinator.provider = ClaudeProvider;
+      fallbackCoordinator._api = { error: 'Network error', result: null };
+      fallbackCoordinator.latestState = { modelRaw: 'claude-sonnet-5' };
+      const prevDoc = globalThis.document;
+      globalThis.document = doc([
+        el('div', 'First prompt', { 'data-testid': 'user-message' }),
+        el('div', 'First reply', { class: 'font-claude-response' })
+      ]);
+      const fallbackExport = fallbackCoordinator.buildExportData();
+      globalThis.document = prevDoc;
+      assert('Claude export falls back to DOM when API fails and marks isPartial: true',
+        fallbackExport.source === 'dom' &&
+        fallbackExport.isPartial === true &&
+        fallbackExport.messages.length === 2 &&
+        fallbackExport.messages[0].role === 'user' &&
+        fallbackExport.messages[1].role === 'assistant'
+      );
     }
 
     // ------------------------------------------------------------------ ChatGPT unchanged

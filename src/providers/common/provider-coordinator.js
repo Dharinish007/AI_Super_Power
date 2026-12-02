@@ -18,6 +18,7 @@ import { mergeLiveTurns } from './turn-merger.js';
 import { ChatGPTDOMObserver } from '../chatgpt/chatgpt-dom.js';
 import { invalidateText, trustTextCache } from './providers.js';
 import { conversationRef, diagnosticsSnapshot, limitEvidence, addIntelligence } from './coordinator-common.js';
+import { checkSelectorHealth } from './selector-health.js';
 import { ExportDialog } from '../../ui/widget/export-dialog.js';
 import { ClaudeMessageParser } from '../claude/claude-message-parser.js';
 import { ClaudeNavRail } from '../../features/nav-rail/nav-rail.js';
@@ -65,7 +66,8 @@ export class ProviderCoordinator {
         const { encoding, scale } = this._counting();
         return Math.round(this.tokenizer.countTokens(text, encoding) * scale);
       },
-      onExportClick: () => this.openExportDialog()
+      onExportClick: () => this.openExportDialog(),
+      onRefresh: () => this.refresh()
     });
     this.domObserver = null;
     this.latestState = null;
@@ -122,6 +124,7 @@ export class ProviderCoordinator {
     this._syncRouteVisibility();
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('popstate', () => this._syncRouteVisibility());
+      window.addEventListener('hashchange', () => this._syncRouteVisibility());
     }
     this.domObserver = new ChatGPTDOMObserver({
       onChange: (event) => this.handleDOMChange(event),
@@ -239,29 +242,52 @@ export class ProviderCoordinator {
     return diagnosticsSnapshot(this.latestState, currentRef, { provider: this.provider.name });
   }
 
+  buildExportData() {
+    let exportData = null;
+    if (this.provider.name === 'Claude') {
+      const raw = this._api?.result?.rawConversation || this.latestState?.rawConversation;
+      if (raw && Array.isArray(raw.chat_messages)) {
+        exportData = ClaudeMessageParser.parseFromApi(raw, {
+          model: this.latestState?.modelRaw || raw.model,
+          title: raw.name || (typeof document !== 'undefined' ? document.title : '')
+        });
+        exportData.authoritativeTurnCount = this._api?.result?.visibleTurns ?? exportData.messages.length;
+      } else if (typeof document !== 'undefined') {
+        exportData = ClaudeMessageParser.parseFromDom(document, {
+          model: this.latestState?.modelRaw || null
+        });
+        exportData.isPartial = true;
+        exportData.authoritativeTurnCount = this._api?.result?.visibleTurns ?? null;
+      }
+    }
+    if (!exportData) {
+      const rawMsgs = Array.isArray(this._lastViewState?.messages)
+        ? this._lastViewState.messages
+        : (Array.isArray(this.latestState?.tokens?.contextMessages) ? this.latestState.tokens.contextMessages : []);
+      exportData = {
+        title: (typeof document !== 'undefined' ? document.title : '') || `${this.provider.name} Conversation`,
+        provider: this.provider.name,
+        model: this._lastViewState?.model || this.latestState?.modelRaw || 'Unknown',
+        source: this._api?.result ? 'api' : 'dom',
+        isPartial: !this._api?.result,
+        exportedAt: Date.now(),
+        messages: rawMsgs.map((m, i) => ({
+          id: m.id || `msg-${i}`,
+          role: m.role || 'user',
+          text: String(m.text || ''),
+          blocks: m.text ? [{ type: 'paragraph', text: String(m.text) }] : []
+        }))
+      };
+    }
+    return exportData;
+  }
+
   openExportDialog() {
     try {
-      let exportData = null;
-      if (this.provider.name === 'Claude') {
-        const raw = this._api?.result || this.latestState?.rawConversation;
-        if (raw) {
-          exportData = ClaudeMessageParser.parseFromApi(raw);
-        } else if (typeof document !== 'undefined') {
-          exportData = ClaudeMessageParser.parseFromDom(document);
-        }
-      }
-      if (!exportData) {
-        exportData = {
-          title: (typeof document !== 'undefined' ? document.title : '') || 'Conversation',
-          provider: this.provider.name,
-          model: this.latestState?.modelRaw || 'Unknown',
-          source: 'dom',
-          exportedAt: Date.now(),
-          messages: []
-        };
-      }
+      const exportData = this.buildExportData();
       const dialog = new ExportDialog({
-        data: exportData
+        data: exportData,
+        provider: this.provider?.name
       });
       dialog.open();
     } catch (err) {
@@ -610,7 +636,20 @@ export class ProviderCoordinator {
         }));
         this.navRail.setAuthoritativeMessages(userMsgs);
       }
-      this.showState(toWidgetState(state, { provider: p.name }));
+      const nowMs = Date.now();
+      let selectorHealth = this._lastSelectorHealth;
+      if (!selectorHealth || selectorHealth.status !== 'OK' || (nowMs - (this._lastSelectorHealthAt || 0) >= 2000)) {
+        selectorHealth = checkSelectorHealth(p.name, document, {
+          hasConversation: Boolean(conversationId),
+          hasAuthoritativeData: Boolean(this._api?.result),
+          hasMessages: messages.length > 0,
+          awaitingData: Boolean(state.observables?.awaitingData)
+        });
+        this._lastSelectorHealth = selectorHealth;
+        this._lastSelectorHealthAt = nowMs;
+      }
+      state.diagnostics.selectorHealth = selectorHealth;
+      this.showState(toWidgetState(state, { provider: p.name, selectorHealth }));
       this.syncState(state);
     } catch (err) {
       console.error(`[Context Monitor] ${p.name} extraction error:`, err);

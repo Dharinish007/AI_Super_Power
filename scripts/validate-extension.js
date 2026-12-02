@@ -72,8 +72,10 @@ assert(manifest.permissions.every(p => ['storage', 'unlimitedStorage', 'sidePane
 const SUPPORTED_HOSTS = ['https://chatgpt.com/*', 'https://chat.openai.com/*', 'https://claude.ai/*', 'https://gemini.google.com/*'];
 assert(JSON.stringify([...(manifest.host_permissions || [])].sort()) === JSON.stringify([...SUPPORTED_HOSTS].sort()), 'Host permissions scoped exactly to ChatGPT, Claude and Gemini');
 
-// 5. Config files check (inlined into content-script.js by the build)
+// 5. Config & export tab files check (config is inlined into content-script.js by the build)
 assert(fs.existsSync(path.join(rootDir, 'config', 'model-limits.json')), 'config/model-limits.json exists');
+assert(fs.existsSync(path.join(rootDir, 'export', 'export.html')), 'export/export.html exists');
+assert(fs.existsSync(path.join(rootDir, 'export', 'export.js')), 'export/export.js exists');
 
 console.log('\n--- Verification Result ---');
 if (errorCount === 0) {

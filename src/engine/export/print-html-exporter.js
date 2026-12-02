@@ -159,7 +159,7 @@ export function toPrintHtml(data, options = {}) {
     <div class="toolbar-content">
       <div class="toolbar-title">${escapeHtml(title)}</div>
       <div class="toolbar-actions">
-        <button type="button" class="print-button" onclick="window.print()">
+        <button type="button" class="print-button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: middle; margin-right: 6px;"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
           Print / Save as PDF
         </button>
@@ -172,9 +172,17 @@ export function toPrintHtml(data, options = {}) {
 
   // 2. Metadata Banner
   if (includeHeader) {
+    const isDomFallback = safeData.source === 'dom' || safeData.isPartial === true;
+    const totalTurns = typeof safeData.authoritativeTurnCount === 'number'
+      ? safeData.authoritativeTurnCount
+      : messages.length;
+    const completenessLine = isDomFallback
+      ? 'Partial, DOM fallback'
+      : `Exported ${messages.length} of ${totalTurns} messages, source: API`;
     bodyContent += `
     <section class="export-header">
       <h1 class="export-title">${escapeHtml(title)}</h1>
+      <p class="export-completeness">${escapeHtml(completenessLine)}</p>
       <div class="metadata-grid">
         <div class="metadata-item">
           <span class="metadata-label">Provider</span>

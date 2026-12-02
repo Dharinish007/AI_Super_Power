@@ -3265,7 +3265,7 @@ function toPrintHtml(data, options = {}) {
     <div class="toolbar-content">
       <div class="toolbar-title">${escapeHtml(title)}</div>
       <div class="toolbar-actions">
-        <button type="button" class="print-button" onclick="window.print()">
+        <button type="button" class="print-button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: middle; margin-right: 6px;"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
           Print / Save as PDF
         </button>
@@ -3278,9 +3278,17 @@ function toPrintHtml(data, options = {}) {
 
   // 2. Metadata Banner
   if (includeHeader) {
+    const isDomFallback = safeData.source === 'dom' || safeData.isPartial === true;
+    const totalTurns = typeof safeData.authoritativeTurnCount === 'number'
+      ? safeData.authoritativeTurnCount
+      : messages.length;
+    const completenessLine = isDomFallback
+      ? 'Partial, DOM fallback'
+      : `Exported ${messages.length} of ${totalTurns} messages, source: API`;
     bodyContent += `
     <section class="export-header">
       <h1 class="export-title">${escapeHtml(title)}</h1>
+      <p class="export-completeness">${escapeHtml(completenessLine)}</p>
       <div class="metadata-grid">
         <div class="metadata-item">
           <span class="metadata-label">Provider</span>
@@ -4369,6 +4377,7 @@ const DEFAULT_FEATURES = Object.freeze({
   countdown: true,           // Feature 1: default ON
   alerts: true,              // Feature 2: default ON
   newChatSuggestion: true,   // Feature 3: default ON
+  handoffSuggestion: true,   // Smart Capsule handoff suggestion at 80%+
   biggestItem: false,        // Feature 4: default OFF until verified
   usageHistory: false,       // Feature 5: default OFF until verified
   preSendEstimate: false,    // Feature 6: default OFF until verified
@@ -4418,6 +4427,7 @@ function normalizeSettings(raw) {
       countdown: bool(feat.countdown, DEFAULT_FEATURES.countdown),
       alerts: alertsVal,
       newChatSuggestion: bool(feat.newChatSuggestion, DEFAULT_FEATURES.newChatSuggestion),
+      handoffSuggestion: bool(feat.handoffSuggestion, DEFAULT_FEATURES.handoffSuggestion),
       biggestItem: bool(feat.biggestItem, DEFAULT_FEATURES.biggestItem),
       usageHistory: bool(feat.usageHistory, DEFAULT_FEATURES.usageHistory),
       preSendEstimate: bool(feat.preSendEstimate, DEFAULT_FEATURES.preSendEstimate),
@@ -5928,6 +5938,237 @@ function downloadMarkdownFile(markdown, filename = 'context-checkpoint.md') {
 }
 
 
+  // --- src/features/diagnostics/diagnostics-export.js ---
+  /**
+ * AI Context Monitor - Diagnostics Export (No Chat Content)
+ *
+ * Builds a sanitized JSON bug-report bundle containing runtime metadata,
+ * model/plan/limit provenance, selector health, and the last 20 non-content errors.
+ * Never includes message text, capsule/skill bodies, titles, file names, or URLs
+ * with query strings or conversation IDs.
+ */
+
+const MAX_ERRORS = 20;
+
+/**
+ * Extracts a safe browser version string from a User-Agent without extra host details.
+ * @param {string} [ua]
+ * @returns {string}
+ */
+function parseBrowserVersion(ua = typeof navigator !== 'undefined' ? navigator.userAgent : '') {
+  const s = String(ua || '');
+  const m = s.match(/(Edg|Chrome|Chromium|Firefox)\/([\d.]+)/);
+  return m ? `${m[1]}/${m[2]}` : 'unknown';
+}
+
+/**
+ * Classifies a page URL into a generic route type without exposing IDs or query strings.
+ * @param {string} [url]
+ * @returns {string}
+ */
+function classifyRouteType(url) {
+  if (!url || typeof url !== 'string') return 'unknown';
+  let u;
+  try {
+    u = new URL(url);
+  } catch (_) {
+    return 'unknown';
+  }
+  const host = u.hostname.toLowerCase();
+  const path = u.pathname || '/';
+  const hash = u.hash || '';
+
+  if (host === 'chatgpt.com' || host === 'chat.openai.com' || host.endsWith('.chatgpt.com')) {
+    if (/^\/g\/[^/]+\/c\/[^/]+/i.test(path)) return 'custom_gpt_chat';
+    if (/^\/g\/[^/]+/i.test(path)) return 'custom_gpt';
+    if (/^\/c\/[^/]+/i.test(path)) return 'chat';
+    if (path === '/' || path === '') return 'new_chat';
+    return 'other';
+  }
+
+  if (host === 'claude.ai' || host.endsWith('.claude.ai')) {
+    if (/^#settings/i.test(hash) || /^\/settings/i.test(path)) return 'settings';
+    if (/^\/chat\/[^/]+/i.test(path)) return 'chat';
+    if (/^\/new(?:\/|$)/i.test(path)) return 'new_chat';
+    if (path === '/' || path === '') return 'home';
+    return 'other';
+  }
+
+  if (host === 'gemini.google.com' || host.endsWith('.gemini.google.com')) {
+    if (/^\/app\/[^/]+/i.test(path)) return 'chat';
+    if (/^\/(?:app|u\/\d+\/app)(?:\/|$)/i.test(path)) return 'new_chat';
+    if (path === '/' || path === '') return 'home';
+    return 'other';
+  }
+
+  return 'unsupported';
+}
+
+/**
+ * Strips URLs, query strings, and potential IDs from an error record.
+ * @param {Object|string} err
+ * @returns {{ code: string, source: string, message: string, at: string|null }}
+ */
+function sanitizeDiagnosticsError(err) {
+  if (!err) return { code: 'UNKNOWN', source: 'unknown', message: 'Unknown error', at: null };
+  const raw = typeof err === 'string' ? { message: err } : err;
+  const cleanMsg = String(raw.message || raw.code || 'Error')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/\?[a-z0-9_=&%-]+/gi, '')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f-]{27,}\b/gi, '[id]')
+    .slice(0, 160);
+  return {
+    code: String(raw.code || 'ERROR').slice(0, 48),
+    source: String(raw.source || 'runtime').slice(0, 48),
+    message: cleanMsg,
+    at: raw.at ? String(raw.at) : null
+  };
+}
+
+/**
+ * Normalizes limit source to one of EXACT, OBSERVED, ESTIMATED, UNKNOWN.
+ * @param {string|null|undefined} raw
+ * @returns {'EXACT'|'OBSERVED'|'ESTIMATED'|'UNKNOWN'}
+ */
+function normalizeLimitSource(raw) {
+  const up = String(raw || '').toUpperCase();
+  if (up === 'EXACT' || up === 'OBSERVED' || up === 'ESTIMATED' || up === 'UNKNOWN') return up;
+  return 'UNKNOWN';
+}
+
+/**
+ * Builds a content-free diagnostics bundle suitable for JSON export.
+ * @param {Object} [input]
+ * @returns {Object}
+ */
+function buildDiagnosticsReport(input = {}) {
+  const diag = input.diagnostics || {};
+  const vm = input.vm || {};
+  const rawErrors = Array.isArray(input.errors)
+    ? input.errors
+    : (Array.isArray(diag.errors) ? diag.errors : []);
+
+  const modelId = diag.model?.id || vm.model || 'Unknown';
+  const modelFamily = diag.model?.family || vm.modelFamily || null;
+  const planTier = diag.plan?.tier || vm.plan || 'unknown';
+  const limitSource = normalizeLimitSource(
+    input.limitSource ||
+    diag.limit?.evidenceType ||
+    diag.accuracy?.limit ||
+    (vm.limitStatus === 'VERIFIED' || vm.limitStatus === 'OBSERVED' ? 'OBSERVED' : null)
+  );
+
+  return {
+    schemaVersion: 1,
+    note: 'Contains no chat content.',
+    exportedAt: input.exportedAt || new Date().toISOString(),
+    extensionVersion: String(input.extensionVersion || diag.version || '1.1.0'),
+    browserVersion: parseBrowserVersion(input.browserVersion),
+    provider: String(input.provider || diag.provider || vm.provider || 'Unknown'),
+    routeType: input.routeType || classifyRouteType(input.url),
+    model: {
+      id: String(modelId),
+      family: modelFamily ? String(modelFamily) : null
+    },
+    plan: {
+      tier: String(planTier)
+    },
+    limitSource,
+    selectorHealth: input.selectorHealth || diag.selectorHealth || 'not available',
+    recentErrors: rawErrors.slice(-MAX_ERRORS).map(sanitizeDiagnosticsError)
+  };
+}
+
+
+  // --- src/features/handoff/handoff-suggestion.js ---
+  /**
+ * AI Context Monitor - Smart Handoff Suggestion (80%+ Usage)
+ *
+ * Suggests creating a Capsule when a chat reaches >= 80% of an EXACT or OBSERVED
+ * context window. Dismissing hides the suggestion for that chat until usage drops
+ * below 80% and rises again.
+ */
+
+const HANDOFF_DISMISS_KEY = 'handoff_dismissed';
+const MAX_DISMISSED_CHATS = 200;
+
+/**
+ * Pure predicate determining whether the handoff suggestion should be shown.
+ * @param {{
+ *   percentage: number|null|undefined,
+ *   limitEvidenceType: string|null|undefined,
+ *   enabled?: boolean,
+ *   dismissed?: boolean
+ * }} params
+ * @returns {boolean}
+ */
+function shouldShowHandoffSuggestion({ percentage, limitEvidenceType, enabled = true, dismissed = false } = {}) {
+  if (!enabled || dismissed) return false;
+  if (limitEvidenceType !== 'EXACT' && limitEvidenceType !== 'OBSERVED') return false;
+  if (typeof percentage !== 'number' || !Number.isFinite(percentage)) return false;
+  return percentage >= 80;
+}
+
+/**
+ * Reads the dismissed-chats map from storage.
+ * @param {{ get: Function }} area
+ * @returns {Promise<Record<string, { dismissedAt: number }>>}
+ */
+async function readDismissedHandoffs(area) {
+  if (!area || typeof area.get !== 'function') return {};
+  try {
+    const res = await area.get(HANDOFF_DISMISS_KEY);
+    const map = res?.[HANDOFF_DISMISS_KEY];
+    return map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+/**
+ * Records a dismissal for `chatId` in storage.
+ * @param {{ get: Function, set: Function }} area
+ * @param {string} chatId
+ * @param {number} [now]
+ */
+async function dismissHandoffSuggestion(area, chatId, now = Date.now()) {
+  if (!area || typeof area.set !== 'function' || !chatId) return {};
+  const map = await readDismissedHandoffs(area);
+  const next = { ...map, [chatId]: { dismissedAt: now } };
+  const keys = Object.keys(next);
+  if (keys.length > MAX_DISMISSED_CHATS) {
+    keys.sort((a, b) => (next[b]?.dismissedAt || 0) - (next[a]?.dismissedAt || 0));
+    const trimmed = Object.fromEntries(keys.slice(0, MAX_DISMISSED_CHATS).map(k => [k, next[k]]));
+    await area.set({ [HANDOFF_DISMISS_KEY]: trimmed });
+    return trimmed;
+  }
+  await area.set({ [HANDOFF_DISMISS_KEY]: next });
+  return next;
+}
+
+/**
+ * Clears a chat's dismissal if usage drops strictly below 80%, allowing re-triggering later.
+ * @param {{ get: Function, set: Function }} area
+ * @param {string} chatId
+ * @param {number|null|undefined} percentage
+ * @returns {Promise<boolean>} true if currently dismissed, false otherwise
+ */
+async function reconcileHandoffDismissal(area, chatId, percentage) {
+  if (!chatId) return false;
+  const map = await readDismissedHandoffs(area);
+  if (!map[chatId]) return false;
+  if (typeof percentage === 'number' && Number.isFinite(percentage) && percentage < 80) {
+    const next = { ...map };
+    delete next[chatId];
+    if (area && typeof area.set === 'function') {
+      await area.set({ [HANDOFF_DISMISS_KEY]: next }).catch(() => {});
+    }
+    return false;
+  }
+  return true;
+}
+
+
   // --- src/features/nav-rail/claude-user-detector.js ---
   /**
  * Claude User Message Detector
@@ -6613,6 +6854,7 @@ class ClaudeNavRail {
 
     this.listEl.addEventListener('keydown', (e) => this._handleKeyDown(e));
     root.addEventListener('wheel', (e) => this._handleWheel(e), { passive: false });
+    host.addEventListener('wheel', (e) => this._handleWheel(e), { passive: false });
 
     (this.doc.body || this.doc.documentElement)?.appendChild(host);
 
@@ -6911,6 +7153,7 @@ class ClaudeNavRail {
     if (this.messages.length <= 1) return;
     if (Math.abs(e.deltaY) < 4) return;
     e.preventDefault();
+    e.stopPropagation();
     const dir = e.deltaY > 0 ? 1 : -1;
     const next = Math.max(0, Math.min(this.messages.length - 1, this.activeIndex + dir));
     if (next !== this.activeIndex) {
@@ -7003,11 +7246,14 @@ class ClaudeNavRail {
       const scroller = this._findScrollContainer();
       if (scroller && this.messages.length > 1) {
         const ratio = index / (this.messages.length - 1);
-        const top = Math.round(ratio * Math.max(0, scroller.scrollHeight - scroller.clientHeight));
-        scroller.scrollTo?.({ top, behavior });
-        await new Promise((r) => setTimeout(r, 120));
-        this.refresh();
-        targetEl = this.messages[index]?.element;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const top = Math.round(ratio * Math.max(0, scroller.scrollHeight - scroller.clientHeight));
+          scroller.scrollTo?.({ top, behavior: 'auto' });
+          await new Promise((r) => setTimeout(r, 180));
+          this.refresh();
+          targetEl = this.messages[index]?.element;
+          if (targetEl && targetEl.isConnected !== false) break;
+        }
       }
     }
 
@@ -7085,11 +7331,20 @@ class ClaudeNavRail {
     if (!this.root) return;
 
     if (this.detectionError || this.messages.length === 0) {
+      const path = String(this.win?.location?.pathname || '');
+      const isNewRoute = /^\/new(?:\/|$)/i.test(path);
+      if (this.host) {
+        this.host.style.display = this._routeVisible && !isNewRoute ? '' : 'none';
+      }
       this.listEl.textContent = '';
       this.statusEl.hidden = true;
-      this.fallbackEl.hidden = false;
+      this.fallbackEl.hidden = isNewRoute;
       this._hidePreview();
       return;
+    }
+
+    if (this.host && this._routeVisible) {
+      this.host.style.display = '';
     }
 
     this.fallbackEl.hidden = true;
@@ -8581,7 +8836,7 @@ const STYLES = `
   .settings input { flex: none; accent-color: var(--accent); }
 
   /* Glance Strip & Detail Drawer */
-  .glance-container { display: flex; flex-direction: column; width: 100%; max-width: 768px; margin: 0 auto 6px; box-sizing: border-box; }
+  .glance-container { display: flex; flex-direction: column; width: 100%; max-width: 768px; margin: 0 auto 2px; box-sizing: border-box; }
 
   .detail-drawer {
     width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
@@ -8620,12 +8875,12 @@ const STYLES = `
   /* Strip Box (Usage Panel) - Matches main chat page background cleanly with no gap */
   .strip-box {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between;
-    width: 100%; min-height: 40px; padding: 8px 14px 6px;
-    background: var(--acm-composer-bg, var(--bg));
+    width: 100%; min-height: 30px; padding: 4px 12px;
+    background: var(--acm-composer-bg, transparent);
     border: none;
     border-radius: 10px;
     user-select: none; box-sizing: border-box; color: var(--acm-composer-text, var(--text));
-    gap: 12px; position: relative; z-index: 30;
+    gap: 10px; position: relative; z-index: 30;
   }
   .strip-weekly-wrap {
     display: inline-flex; align-items: center; gap: 8px; margin-left: 12px;
@@ -8663,6 +8918,7 @@ const STYLES = `
   .strip-dot.seg-sys { background: var(--s3); }
   .strip-fresh-note {
     font-size: 11.5px; color: var(--muted); line-height: 1.4;
+    width: 100%; text-align: center; white-space: nowrap;
   }
 
   /* Bottom row / right elements */
@@ -8762,26 +9018,108 @@ const STYLES = `
   .draft-estimate { display: inline-flex; align-items: center; font-size: 11px; color: var(--muted); padding: 2px 8px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); margin-bottom: 4px; width: fit-content; }
   .visible-only-badge { font-size: 10px; color: var(--muted); margin-left: 4px; font-weight: normal; }
 
-  /* Context breakdown hover popover (~220px wide) */
+  /* Context Monitor popover (Level 2) */
   .acm-popover {
     position: absolute;
     bottom: calc(100% + 8px);
     right: 0;
-    width: 220px;
+    width: min(336px, calc(100vw - 24px));
+    max-height: min(460px, calc(100vh - 96px));
+    overflow-y: auto;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
+    border-radius: 10px;
+    padding: 12px;
     z-index: 2147483100;
     color: var(--text);
     font-size: 11.5px;
     box-sizing: border-box;
     pointer-events: auto;
+    box-shadow: var(--shadow);
   }
   .acm-popover.flip-below {
     bottom: auto;
     top: calc(100% + 8px);
   }
+  .ctx-mini-bar {
+    width: 24px; height: 3px; border-radius: 999px; background: var(--track);
+    overflow: hidden; flex: none; margin-left: 4px;
+  }
+  .ctx-mini-fill { display: block; height: 100%; width: 0%; border-radius: inherit; background: var(--good); transition: width 150ms ease; }
+  .ctx-mini-fill.warn { background: var(--warn); }
+  .ctx-mini-fill.danger { background: var(--danger); }
+  .ctx-mini-fill.neutral { background: var(--muted); opacity: 0.5; }
+
+  .cm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .cm-title-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .cm-title { font-weight: 700; font-size: 12px; color: var(--text); }
+  .cm-badge {
+    font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .cm-badge.ok { color: var(--good); border-color: rgba(34, 197, 94, 0.35); }
+  .cm-badge.warn { color: var(--warn-text); border-color: rgba(245, 158, 11, 0.4); }
+  .cm-badge.danger { color: var(--danger); border-color: rgba(239, 68, 68, 0.45); }
+  .cm-head-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+  .cm-action-btn {
+    padding: 2px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
+    color: var(--muted); border: 1px solid var(--border); background: transparent;
+  }
+  .cm-action-btn:hover { color: var(--text); background: var(--hover); }
+  .cm-close-btn { width: 22px; height: 22px; display: grid; place-items: center; border-radius: 5px; color: var(--muted); }
+  .cm-close-btn:hover { color: var(--text); background: var(--hover); }
+
+  .cm-overview {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; margin-bottom: 10px;
+  }
+  .cm-hero-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .cm-pct-big { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1; }
+  .cm-pct-big.ok { color: var(--good); }
+  .cm-pct-big.warn { color: var(--warn-text); }
+  .cm-pct-big.danger { color: var(--danger); }
+  .cm-pct-big.neutral { color: var(--muted); }
+  .cm-stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px; }
+  .cm-stat { display: flex; flex-direction: column; gap: 1px; }
+  .cm-stat-label { font-size: 10px; color: var(--muted); }
+  .cm-stat-val { font-size: 11px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .cm-seg-bar { display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: var(--track); gap: 1px; }
+  .cm-seg { height: 100%; min-width: 2px; transition: width 150ms ease; }
+  .cm-seg-avail { height: 100%; background: var(--track); flex: 1; }
+
+  .cm-cat-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .cm-cat-item { border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+  .cm-cat-btn {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; text-align: left; color: var(--text); font-size: 11px;
+  }
+  .cm-cat-btn:hover { background: var(--hover); }
+  .cm-cat-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  .cm-cat-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .cm-cat-name { font-weight: 600; color: var(--text); }
+  .cm-cat-right { display: inline-flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; flex: none; }
+  .cm-cat-tok { color: var(--muted); font-size: 10.5px; }
+  .cm-cat-pct { font-weight: 600; color: var(--text); min-width: 28px; text-align: right; }
+  .cm-cat-chev { color: var(--muted); font-size: 10px; }
+  .cm-cat-detail { padding: 6px 8px 8px 22px; font-size: 10.5px; color: var(--muted); line-height: 1.4; border-top: 1px solid var(--border); }
+  .cm-cat-meta { margin-top: 4px; color: var(--text); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+
+  .cm-rem-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg);
+    font-size: 11px;
+  }
+  .cm-rem-label { color: var(--muted); }
+  .cm-rem-val { font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .cm-warn-banner {
+    margin-top: 8px; padding: 7px 9px; border-radius: 7px; font-size: 11px; line-height: 1.35;
+    border: 1px solid var(--border);
+  }
+  .cm-warn-banner.warn { color: var(--warn-text); border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.08); }
+  .cm-warn-banner.danger { color: var(--danger); border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.08); }
+  .cm-warn-banner.neutral { color: var(--muted); background: var(--bg); }
+  .drawer-quotas { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); }
+  .drawer-history-empty { font-size: 11px; color: var(--muted); }
   .acm-popover-title {
     font-weight: 700;
     font-size: 11.5px;
@@ -8891,9 +9229,198 @@ const STYLES = `
   .sp-breakdown-val { color: var(--muted); font-variant-numeric: tabular-nums; }
   .sp-footer-updated { font-size: 11px; color: var(--muted); padding: 8px 16px; border-top: 1px solid var(--border); }
 
+  /* Side Panel Card Dashboard Layout */
+  .sp-cards { display: flex; flex-direction: column; gap: 10px; padding: 12px; }
+  .sp-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .sp-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sp-card-label { font-size: 11px; font-weight: 600; color: var(--muted); }
+  .sp-card-sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .sp-hero-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .sp-hero-left { font-size: 22px; font-weight: 700; color: var(--text); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; line-height: 1.15; }
+  .sp-pct-pill {
+    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 6px;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+    background: rgba(34, 197, 94, 0.14); color: var(--good); border: 1px solid rgba(34, 197, 94, 0.28);
+  }
+  .sp-pct-pill.warn { background: rgba(245, 158, 11, 0.14); color: var(--warn-text); border-color: rgba(245, 158, 11, 0.28); }
+  .sp-pct-pill.danger { background: rgba(239, 68, 68, 0.14); color: var(--danger); border-color: rgba(239, 68, 68, 0.28); }
+  .sp-chart-box {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; min-height: 56px; display: flex; flex-direction: column; justify-content: center;
+  }
+  .sp-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .sp-card-foot .ok { color: var(--good); font-weight: 600; }
+  .sp-bar-list { display: flex; flex-direction: column; gap: 10px; }
+  .sp-bar-item { display: flex; flex-direction: column; gap: 4px; }
+  .sp-bar-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+  .sp-bar-name { color: var(--text); font-weight: 500; }
+  .sp-bar-val { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .sp-bar-track { height: 5px; border-radius: 999px; background: var(--track); overflow: hidden; }
+  .sp-bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s ease; }
+  .sp-bar-fill.seg-user { background: var(--s2); }
+  .sp-bar-fill.seg-asst { background: var(--s1); }
+  .sp-bar-fill.seg-sys { background: var(--s3); }
+  .sp-info-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .sp-info-cell {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; min-width: 0;
+  }
+  .sp-info-cell .k { font-size: 10.5px; color: var(--muted); display: block; }
+  .sp-info-cell .v { font-size: 12px; font-weight: 600; color: var(--text); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+
   .hide { display: none !important; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 `;
+
+
+  // --- src/ui/widget/context-monitor-model.js ---
+  /**
+ * Context Monitor - Pure View-Model
+ *
+ * Single source of truth for Context Monitor calculations across Level 1, Level 2, and Level 3.
+ * - Uses only genuine breakdown fields exposed by adapters (system, user, assistant).
+ * - Never invents categories or fabricates missing/unknown capacities.
+ * - Keeps Context Window capacity strictly separate from Session/Weekly quotas.
+ */
+
+const CONTEXT_WARNING_THRESHOLDS = Object.freeze({
+  approaching: 70,
+  critical: 85,
+  veryCritical: 95
+});
+
+function getContextWarningState(percent, hasReliableCapacity = true) {
+  if (!hasReliableCapacity || typeof percent !== 'number' || !Number.isFinite(percent)) {
+    return {
+      level: 'unknown',
+      label: 'Capacity unknown',
+      message: 'Context window limit could not be determined reliably.',
+      tone: 'neutral'
+    };
+  }
+  if (percent >= CONTEXT_WARNING_THRESHOLDS.veryCritical) {
+    return {
+      level: 'very_critical',
+      label: 'Very Critical',
+      message: 'Context capacity is nearly exhausted. Start a new chat or export soon.',
+      tone: 'danger'
+    };
+  }
+  if (percent >= CONTEXT_WARNING_THRESHOLDS.critical) {
+    return {
+      level: 'critical',
+      label: 'Critical',
+      message: 'Context capacity is critical. Consider starting a new chat or exporting.',
+      tone: 'danger'
+    };
+  }
+  if (percent >= CONTEXT_WARNING_THRESHOLDS.approaching) {
+    return {
+      level: 'approaching',
+      label: 'Approaching Limit',
+      message: 'Context capacity is getting limited.',
+      tone: 'warn'
+    };
+  }
+  return {
+    level: 'healthy',
+    label: 'Healthy',
+    message: '',
+    tone: 'ok'
+  };
+}
+
+/**
+ * Builds the normalized Context Monitor view-model from strip adapter data.
+ * @param {Object} data
+ */
+function buildContextMonitorModel(data = {}) {
+  const ctx = data?.context || {};
+  const bk = data?.breakdown || {};
+  const provider = data?.provider || 'Assistant';
+
+  const rawUsed = typeof ctx.used === 'number' && Number.isFinite(ctx.used) ? Math.max(0, ctx.used) : null;
+  const rawLimit = typeof ctx.limit === 'number' && Number.isFinite(ctx.limit) && ctx.limit > 0
+    ? ctx.limit
+    : (typeof ctx.refLimit === 'number' && Number.isFinite(ctx.refLimit) && ctx.refLimit > 0 ? ctx.refLimit : null);
+  const isApprox = ctx.approx === true || ctx.source === 'estimated';
+  const hasReliableCapacity = rawLimit !== null && rawUsed !== null;
+
+  const percent = hasReliableCapacity
+    ? Math.min(100, Math.max(0, Math.round((rawUsed / rawLimit) * 100)))
+    : null;
+  const remaining = hasReliableCapacity ? Math.max(0, rawLimit - rawUsed) : null;
+  const remainingPercent = percent !== null ? Math.max(0, 100 - percent) : null;
+
+  const warning = getContextWarningState(percent, hasReliableCapacity);
+
+  const defs = [
+    {
+      key: 'system',
+      label: 'System',
+      tokens: bk.system,
+      colorVar: 'var(--s3)',
+      description: 'System instructions, developer prompts, and site framing included with every turn.'
+    },
+    {
+      key: 'user',
+      label: 'You',
+      tokens: bk.user,
+      colorVar: 'var(--s1)',
+      description: 'Your messages and extracted text from files you attached in this conversation.'
+    },
+    {
+      key: 'assistant',
+      label: provider,
+      tokens: bk.assistant,
+      colorVar: 'var(--s2)',
+      description: `Replies, code blocks, and tool outputs generated by ${provider}.`
+    }
+  ];
+
+  const categories = [];
+  for (const def of defs) {
+    if (typeof def.tokens !== 'number' || !Number.isFinite(def.tokens) || def.tokens < 0) continue;
+    const sharePercent = rawLimit ? Math.min(100, Math.max(0, Math.round((def.tokens / rawLimit) * 100))) : null;
+    const barPercent = rawLimit ? Math.min(100, Math.max(0, (def.tokens / rawLimit) * 100)) : 0;
+    categories.push({
+      key: def.key,
+      label: def.label,
+      tokens: def.tokens,
+      percent: sharePercent,
+      barPercent,
+      colorVar: def.colorVar,
+      description: def.description
+    });
+  }
+
+  const totalBarUsed = categories.reduce((sum, c) => sum + c.barPercent, 0);
+  const availableBarPercent = rawLimit ? Math.max(0, 100 - Math.min(100, totalBarUsed)) : 0;
+
+  const history = Array.isArray(data?.history) ? data.history.filter(p => p && typeof p.pct === 'number') : [];
+  const quotas = Array.isArray(data?.rows) ? data.rows : [];
+
+  return {
+    used: rawUsed,
+    limit: rawLimit,
+    remaining,
+    percent,
+    remainingPercent,
+    isApprox,
+    hasReliableCapacity,
+    warning,
+    categories,
+    availableBarPercent,
+    history,
+    quotas,
+    biggest: data?.biggest || null,
+    model: data?.model || null,
+    provider
+  };
+}
 
 
   // --- src/ui/widget/strip-component.js ---
@@ -8923,6 +9450,7 @@ const STYLES = `
 
 
 
+
 const RING_R = 9;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_R; // ~56.55
 
@@ -8940,6 +9468,7 @@ class StripComponent {
     this._hoverTimer = null;
     this._ctxHoverTimer = null;
     this._ctxPinned = false;
+    this._expandedCategories = new Set();
     this._limitLeaveTimer = null;
     this._ringLimit = null;
     this._pinnedOpen = false;
@@ -9027,6 +9556,10 @@ class StripComponent {
     this.dSparklinePath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     sSvg.appendChild(this.dSparklinePath);
     this.dSparklineBox.appendChild(sSvg);
+    this.dHistoryEmpty = h('div', 'drawer-row drawer-history-empty hide', this.drawer, 'Usage history: Not available yet (collects as you chat)');
+
+    // Separate Session & Weekly Quotas summary (never combined with context window)
+    this.dQuotasRow = h('div', 'drawer-quotas hide', this.drawer);
 
     // Usage details section in drawer
     this.dUsage = h('div', 'drawer-usage hide', this.drawer);
@@ -9134,8 +9667,11 @@ class StripComponent {
     this.ringCenterWrap = h('div', 'ctx-ring-center-wrap hide', this.ctxRingWrap);
     this.ringCenterText = h('span', 'ctx-ring-center-text', this.ringCenterWrap, '—');
 
-    // Percentage directly beside the circle
+    // Percentage directly beside the circle + Level 1 mini usage bar
     this.ctxVal = h('span', 'ctx-pct', this.ctxRingWrap, '—');
+    this.ctxMiniBar = h('span', 'ctx-mini-bar', this.ctxRingWrap);
+    this.ctxMiniBar.setAttribute('aria-hidden', 'true');
+    this.ctxMiniFill = h('span', 'ctx-mini-fill', this.ctxMiniBar);
 
     // Three-dot menu (⋯) at far right with dynamic upward/downward placement
     this.menuWrap = h('div', 'ext-menu-wrap', this.stripRight);
@@ -9332,62 +9868,135 @@ class StripComponent {
   }
 
   /**
-   * Renders the hover popover for context breakdown:
-   * Rows: System, Hidden, You / Provider, divider, Total (~X / 200K)
+   * Level 2: Interactive Context Monitor Popover.
+   * Shows Context Overview (Used/Max/Remaining + segmented bar), Expandable Categories,
+   * Remaining Capacity, and Warning State.
    */
   _renderCtxHoverPopover() {
     const data = this._data;
     if (!data) return;
-    const ctx = data.context || {};
-    const bk = data.breakdown || {};
-    const ringLimit = ctx.limit || (typeof this._ringLimit === 'number' ? this._ringLimit : null);
-    const used = ctx.used;
-    const isApprox = ctx.approx === true || ctx.source === 'estimated';
+    const model = buildContextMonitorModel(data);
+    const fmtTok = (v) => (typeof v === 'number' && Number.isFinite(v)
+      ? (formatTokens(v, { approx: model.isApprox }) || '0')
+      : 'N/A');
 
     this.ctxPopover.textContent = '';
-    h('div', 'acm-popover-title', this.ctxPopover, 'Context breakdown');
 
-    const uTokens = bk.user ?? 0;
-    const aTokens = bk.assistant ?? 0;
-    const sTokens = bk.system ?? 0;
-    const hTokens = bk.hidden ?? 0;
+    // Header
+    const head = h('div', 'cm-head', this.ctxPopover);
+    const titleWrap = h('div', 'cm-title-wrap', head);
+    h('span', 'cm-title', titleWrap, 'Context Monitor');
+    const badge = h('span', `cm-badge ${model.warning.tone}`, titleWrap, model.warning.label);
+    badge.title = 'Current context window threshold state';
 
-    const fmtPctOrTokens = (tokens) => {
-      if (ringLimit && Number.isFinite(ringLimit) && ringLimit > 0) {
-        return `${Math.round((tokens / ringLimit) * 100)}%`;
-      }
-      if (tokens > 0) {
-        return formatTokens(tokens) || '0';
-      }
-      return '0%';
+    const actions = h('div', 'cm-head-actions', head);
+    const detailBtn = h('button', 'cm-action-btn', actions, 'Details');
+    detailBtn.type = 'button';
+    detailBtn.title = 'Open detailed context dashboard';
+    detailBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._ctxPinned = false;
+      show(this.ctxPopover, false);
+      this.ringBtn.setAttribute('aria-expanded', 'false');
+      this._toggleDrawer(true);
+    });
+
+    const closeBtn = h('button', 'cm-close-btn', actions, '✕');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Close Context Monitor');
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._ctxPinned = false;
+      show(this.ctxPopover, false);
+      this.ringBtn.setAttribute('aria-expanded', 'false');
+    });
+
+    // A. Context Overview
+    const overview = h('div', 'cm-overview', this.ctxPopover);
+    const heroRow = h('div', 'cm-hero-row', overview);
+    const pctText = model.percent !== null ? `${model.percent}%` : 'N/A';
+    h('span', `cm-pct-big ${model.warning.tone}`, heroRow, pctText);
+    const capNote = model.model ? `${model.provider} · ${model.model}` : model.provider;
+    h('span', 'cm-stat-label', heroRow, capNote);
+
+    const statsGrid = h('div', 'cm-stats-grid', overview);
+    const addStat = (label, val, tip) => {
+      const box = h('div', 'cm-stat', statsGrid);
+      const l = h('span', 'cm-stat-label', box, label);
+      if (tip) l.title = tip;
+      h('span', 'cm-stat-val', box, val);
     };
+    addStat('Used', fmtTok(model.used), model.isApprox ? 'Approximate token count' : 'Measured token count');
+    addStat('Maximum', model.limit ? formatTokens(model.limit) : 'Unknown', 'Published model context window');
+    addStat('Remaining', fmtTok(model.remaining), 'Available capacity before context limit');
 
-    // Row 1: System
-    const rSys = h('div', 'acm-popover-row', this.ctxPopover);
-    h('span', 'acm-popover-label', rSys, 'System');
-    h('span', 'acm-popover-val', rSys, fmtPctOrTokens(sTokens));
+    const segBar = h('div', 'cm-seg-bar', overview);
+    segBar.setAttribute('role', 'img');
+    segBar.setAttribute('aria-label', model.percent !== null ? `Context usage ${model.percent}%` : 'Context capacity unknown');
+    for (const cat of model.categories) {
+      if (cat.barPercent <= 0) continue;
+      const seg = h('span', 'cm-seg', segBar);
+      seg.style.width = `${cat.barPercent.toFixed(2)}%`;
+      seg.style.background = cat.colorVar;
+      seg.title = `${cat.label}: ${fmtTok(cat.tokens)} (${cat.percent ?? 0}%)`;
+    }
+    const availSeg = h('span', 'cm-seg-avail', segBar);
+    if (model.availableBarPercent > 0) {
+      availSeg.style.width = `${model.availableBarPercent.toFixed(2)}%`;
+      availSeg.title = `Available: ${fmtTok(model.remaining)}`;
+    }
 
-    // Row 2: Hidden
-    const rHid = h('div', 'acm-popover-row', this.ctxPopover);
-    h('span', 'acm-popover-label', rHid, 'Hidden');
-    h('span', 'acm-popover-val', rHid, hTokens > 0 ? fmtPctOrTokens(hTokens) : '0%');
+    // B. Expandable Category Breakdown
+    if (model.categories.length > 0) {
+      const catList = h('div', 'cm-cat-list', this.ctxPopover);
+      for (const cat of model.categories) {
+        const isExpanded = this._expandedCategories.has(cat.key);
+        const item = h('div', 'cm-cat-item', catList);
+        const btn = h('button', 'cm-cat-btn', item);
+        btn.type = 'button';
+        btn.setAttribute('aria-expanded', String(isExpanded));
 
-    // Row 3: You / Provider (Claude / Gemini / etc.)
-    const prov = data.provider || 'AI';
-    const rYouAsst = h('div', 'acm-popover-row', this.ctxPopover);
-    h('span', 'acm-popover-label', rYouAsst, `You / ${prov}`);
-    const combinedTokens = uTokens + aTokens;
-    h('span', 'acm-popover-val', rYouAsst, fmtPctOrTokens(combinedTokens));
+        const left = h('span', 'cm-cat-left', btn);
+        const dot = h('span', 'cm-cat-dot', left);
+        dot.style.background = cat.colorVar;
+        h('span', 'cm-cat-name', left, cat.label);
 
-    // Divider line
-    h('div', 'acm-popover-divider', this.ctxPopover);
+        const right = h('span', 'cm-cat-right', btn);
+        h('span', 'cm-cat-tok', right, fmtTok(cat.tokens));
+        h('span', 'cm-cat-pct', right, cat.percent !== null ? `${cat.percent}%` : '—');
+        h('span', 'cm-cat-chev', right, isExpanded ? '▾' : '▸');
 
-    // Row 4: Total (~X / 200K)
-    const rTotal = h('div', 'acm-popover-row acm-popover-total', this.ctxPopover);
-    h('span', 'acm-popover-label', rTotal, 'Total');
-    const usedFmt = formatTokens(used, { approx: isApprox }) || '0';
-    const limitFmt = ringLimit ? formatTokens(ringLimit) : 'N/A';
-    h('span', 'acm-popover-val', rTotal, `~${usedFmt} / ${limitFmt}`);
+        const detail = h('div', `cm-cat-detail${isExpanded ? '' : ' hide'}`, item);
+        h('div', null, detail, cat.description);
+        const shareText = cat.percent !== null
+          ? `${fmtTok(cat.tokens)} tokens · ${cat.percent}% of context window`
+          : `${fmtTok(cat.tokens)} tokens`;
+        h('div', 'cm-cat-meta', detail, shareText);
+
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const next = !this._expandedCategories.has(cat.key);
+          if (next) this._expandedCategories.add(cat.key);
+          else this._expandedCategories.delete(cat.key);
+          btn.setAttribute('aria-expanded', String(next));
+          show(detail, next);
+          const chev = btn.querySelector('.cm-cat-chev');
+          if (chev) chev.textContent = next ? '▾' : '▸';
+        });
+      }
+    }
+
+    // C. Remaining Capacity & Warning
+    const remCard = h('div', 'cm-rem-card', this.ctxPopover);
+    h('span', 'cm-rem-label', remCard, 'Remaining capacity');
+    const remText = model.hasReliableCapacity
+      ? `${fmtTok(model.remaining)} (${model.remainingPercent}%)`
+      : 'Unknown';
+    h('span', 'cm-rem-val', remCard, remText);
+
+    if (model.warning.message) {
+      h('div', `cm-warn-banner ${model.warning.tone}`, this.ctxPopover, model.warning.message);
+    }
   }
 
   /**
@@ -9454,11 +10063,30 @@ class StripComponent {
     const rows = Array.isArray(data.rows) ? data.rows : [];
     const ctx = data.context || null;
 
+    if (data.selectorHealth?.status === 'BROKEN') {
+      this.strip.style.display = '';
+      this._countdown.stop();
+      if (this.stripMainRow) show(this.stripMainRow, true);
+      show(this.usageRowsWrap, false);
+      show(this.limitBtn, false);
+      show(this.ctxMsgs, false);
+      if (this.weeklyWrap) show(this.weeklyWrap, false);
+      if (this.ctxRow) show(this.ctxRow, true);
+      setText(this.ctxVal, 'UNKNOWN');
+      this.ringArc.setAttribute('stroke-dashoffset', String(RING_CIRCUMFERENCE));
+      if (this.freshNote) {
+        setText(this.freshNote, 'Reading failed. Refresh the page to retry.');
+        show(this.freshNote, true);
+      }
+      return;
+    }
+
     if (rows.length === 0 && (!ctx || ctx.used === undefined || ctx.used === null)) {
       this.strip.style.display = 'none';
       return;
     }
     this.strip.style.display = '';
+    if (this.freshNote) setText(this.freshNote, 'Chat with AI to calculate your usage...');
 
     const isChatGPT = data.provider === 'ChatGPT';
     const isClaude = data.provider === 'Claude';
@@ -9566,6 +10194,9 @@ class StripComponent {
     if (this.breakdownRow) {
       this.breakdownRow.textContent = '';
       show(this.breakdownRow, false);
+    }
+    if (this.stripMainRow) {
+      show(this.stripMainRow, true);
     }
     if (this.freshNote) {
       show(this.freshNote, isFreshChat);
@@ -9696,6 +10327,14 @@ class StripComponent {
       }
     }
 
+    if (this.ctxMiniFill) {
+      const miniModel = buildContextMonitorModel({ ...data, context: { ...ctx, limit: this._ringLimit } });
+      const nextWidth = miniModel.percent !== null ? `${miniModel.percent}%` : '0%';
+      const nextCls = `ctx-mini-fill ${miniModel.percent !== null ? miniModel.warning.tone : 'neutral'}`;
+      if (this.ctxMiniFill.style.width !== nextWidth) this.ctxMiniFill.style.width = nextWidth;
+      if (this.ctxMiniFill.className !== nextCls) this.ctxMiniFill.className = nextCls;
+    }
+
     // If popover is currently open, refresh its content
     if (!this.ctxPopover.classList.contains('hide')) {
       this._renderCtxHoverPopover();
@@ -9774,11 +10413,34 @@ class StripComponent {
       if (dPath) {
         this.dSparklinePath.setAttribute('d', dPath);
         show(this.dSparklineBox, true);
+        if (this.dHistoryEmpty) show(this.dHistoryEmpty, false);
       } else {
         show(this.dSparklineBox, false);
+        if (this.dHistoryEmpty) show(this.dHistoryEmpty, true);
       }
     } else {
       show(this.dSparklineBox, false);
+      if (this.dHistoryEmpty) show(this.dHistoryEmpty, data.features?.usageHistory !== false);
+    }
+
+    if (this.dQuotasRow) {
+      const quotaRows = Array.isArray(data.rows) ? data.rows.filter(r => r && (typeof r.percent === 'number' || r.note)) : [];
+      const qSig = quotaRows.map(q => `${q.label}:${typeof q.percent === 'number' ? Math.round(q.percent) : q.note}`).join('|');
+      if (this.dQuotasRow.dataset.sig !== qSig) {
+        this.dQuotasRow.dataset.sig = qSig;
+        this.dQuotasRow.textContent = '';
+        if (quotaRows.length > 0) {
+          h('span', 'k', this.dQuotasRow, 'Quotas (separate from context):');
+          for (const q of quotaRows) {
+            const label = q.label === '5h' ? 'Session' : q.label;
+            const val = typeof q.percent === 'number' ? `${Math.round(q.percent)}%` : q.note;
+            h('span', null, this.dQuotasRow, `${label}: ${val}`);
+          }
+          show(this.dQuotasRow, true);
+        } else {
+          show(this.dQuotasRow, false);
+        }
+      }
     }
 
     show(this.dExportRow, Boolean(data.features?.checkpointExport));
@@ -9873,8 +10535,12 @@ function downloadFile(content, filename, mimeType) {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    if (typeof document !== 'undefined' && document.body && a.parentNode) {
+      document.body.removeChild(a);
+    }
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
   }, 100);
 }
 
@@ -10102,13 +10768,17 @@ class ExportDialog {
       downloadFile(md, `${slug}.md`, 'text/markdown;charset=utf-8');
     } else if (this.selectedFormat === 'pdf') {
       const html = toPrintHtml(this.data);
-      const win = window.open('', '_blank');
-      if (win) {
-        win.document.open();
-        win.document.write(html);
-        win.document.close();
+      if (this.data?.provider === 'Claude') {
+        this._openClaudePrintTab(html, slug);
       } else {
-        downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
+        const win = window.open('', '_blank');
+        if (win) {
+          win.document.open();
+          win.document.write(html);
+          win.document.close();
+        } else {
+          downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
+        }
       }
     } else if (this.selectedFormat === 'excel') {
       const xlsx = toExcel(this.data, this.tables);
@@ -10116,6 +10786,30 @@ class ExportDialog {
     }
 
     this.close();
+  }
+
+  _openClaudePrintTab(html, slug) {
+    const fallback = (reason) => {
+      console.warn(`[AI Context Monitor] Print tab unavailable (${reason}); downloading HTML fallback.`);
+      downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
+    };
+    const send = typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function'
+      ? chrome.runtime.sendMessage.bind(chrome.runtime)
+      : null;
+    if (!send) {
+      fallback('runtime unavailable');
+      return;
+    }
+    try {
+      send({ type: 'OPEN_EXPORT_TAB', payload: { html } }, (res) => {
+        const lastErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
+        if (lastErr || !res?.success) {
+          fallback(lastErr?.message || res?.error || 'tab open failed');
+        }
+      });
+    } catch (err) {
+      fallback(err?.message || 'sendMessage threw');
+    }
   }
 
   /**
@@ -10322,6 +11016,8 @@ function toWidgetState(s, opts = {}) {
   } : {};
 
   const isLowerBound = s.completeness?.isLowerBound ?? (!authoritative && Boolean(s.completeness?.domIsPartial));
+  const selectorHealth = opts.selectorHealth || null;
+  const isBroken = selectorHealth?.status === 'BROKEN' && usedTokens === 0 && !(s.tokens?.contextMessages?.length > 0);
 
   const vm = {
     provider,
@@ -10329,11 +11025,13 @@ function toWidgetState(s, opts = {}) {
     model,
     modelFamily,
     plan: tier ? tier.charAt(0).toUpperCase() + tier.slice(1) : null,
-    usedTokens,
-    contextLimit,
-    remainingTokens: contextLimit ? Math.max(0, contextLimit - usedTokens) : null,
-    percentage,
-    limitStatus: contextLimit ? (s.model?.limitStatus === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED') : 'UNKNOWN',
+    usedTokens: isBroken ? null : usedTokens,
+    contextLimit: isBroken ? null : contextLimit,
+    remainingTokens: (!isBroken && contextLimit) ? Math.max(0, contextLimit - usedTokens) : null,
+    percentage: isBroken ? null : percentage,
+    limitStatus: (!isBroken && contextLimit) ? (s.model?.limitStatus === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED') : 'UNKNOWN',
+    limitEvidenceType: (!isBroken && contextLimit) ? (s.limit?.evidenceType || (s.model?.limitStatus === 'VERIFIED' ? 'OBSERVED' : 'ESTIMATED')) : 'UNKNOWN',
+    selectorHealth,
     confidence,
     confidenceLevel: s.confidence?.level || 'LOW',
     evidence: (s.confidence?.factors || []).map(f => ({ ok: f.type === 'positive', text: f.text })),
@@ -10527,13 +11225,13 @@ function claudeAdapter(viewState = {}, _settings = {}) {
     if (typeof viewState.usedTokens === 'number' && Number.isFinite(viewState.usedTokens)) {
       context = {
         used: viewState.usedTokens,
-        limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : 200000,
+        limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : undefined,
         source: 'estimated'
       };
     } else {
       context = {
         used: 0,
-        limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : 200000,
+        limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : undefined,
         source: 'estimated'
       };
     }
@@ -10920,7 +11618,8 @@ class Widgets {
       replySelector: adapter.replySelector || null,
       userSelector: adapter.userSelector || null,
       countTokens: adapter.countTokens || null,
-      onExportClick: adapter.onExportClick || null
+      onExportClick: adapter.onExportClick || null,
+      onRefresh: typeof adapter.onRefresh === 'function' ? adapter.onRefresh : null
     };
     this.page = createPage({ ...this.adapter, getLimits: () => this.vm?.limits || [] });
     this.settings = normalizeSettings();
@@ -10980,14 +11679,24 @@ class Widgets {
       });
     } catch (_) {}
     this._badgeObserver = new MutationObserver(() => {
-      this._ensureGlanceMounted();
       if (this._badgeTimer) return;
-      this._badgeTimer = setTimeout(() => { this._badgeTimer = null; this._paintBadges(); }, 400);
+      this._badgeTimer = setTimeout(() => {
+        this._badgeTimer = null;
+        this._ensureGlanceMounted();
+        this._paintBadges();
+      }, 400);
     });
     this._badgeObserver.observe(document.body || document.documentElement, { childList: true, subtree: true });
 
     try {
-      this._themeObserver = new MutationObserver(() => this._render());
+      this._themeObserver = new MutationObserver(() => {
+        clearTimeout(this._themeTimer);
+        this._themeTimer = setTimeout(() => {
+          this._themeTimer = null;
+          this._lastThemeSyncAt = 0;
+          this._render();
+        }, 200);
+      });
       if (document.documentElement) {
         this._themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
       }
@@ -11048,6 +11757,15 @@ class Widgets {
         } else {
           this._openExportDialog();
         }
+      },
+      onRefresh: () => {
+        if (this.adapter.onRefresh) this.adapter.onRefresh();
+      },
+      onHideStrip: () => {
+        this.settings.widgets.context.enabled = false;
+        this._render();
+        const st = this._storage();
+        if (st) writeSettings(st, { widgets: { context: { enabled: false } } }).catch(() => {});
       }
     });
 
@@ -11069,7 +11787,7 @@ class Widgets {
   _openExportDialog() {
     try {
       let exportData = null;
-      if (typeof ClaudeMessageParser !== 'undefined') {
+      if (this.adapter.provider === 'Claude' && typeof ClaudeMessageParser !== 'undefined') {
         const raw = this.latestState?.rawConversation;
         if (raw) {
           exportData = ClaudeMessageParser.parseFromApi(raw);
@@ -11078,10 +11796,19 @@ class Widgets {
         }
       }
       if (!exportData) {
+        const rawMsgs = Array.isArray(this.vm?.messages) ? this.vm.messages : [];
         exportData = {
-          title: (typeof document !== 'undefined' ? document.title : '') || 'Conversation',
+          title: (typeof document !== 'undefined' ? document.title : '') || `${this.adapter.provider || 'AI'} Conversation`,
           provider: this.adapter.provider || 'AI',
-          messages: []
+          model: this.vm?.model || 'Unknown',
+          source: this.vm?.source === 'authoritative' || this.vm?.source === 'api' ? 'api' : 'dom',
+          exportedAt: Date.now(),
+          messages: rawMsgs.map((m, i) => ({
+            id: m.id || `msg-${i}`,
+            role: m.role || 'user',
+            text: String(m.text || ''),
+            blocks: m.text ? [{ type: 'paragraph', text: String(m.text) }] : []
+          }))
         };
       }
       const dialog = new ExportDialog({
@@ -11204,6 +11931,11 @@ class Widgets {
 
   _ensureGlanceMounted() {
     if (!this.glance || typeof document === 'undefined') return;
+    const now = Date.now();
+    if (this.glance.host.isConnected && this.glance.host.parentElement && (now - (this._lastMountCheckAt || 0) < 1000)) {
+      return;
+    }
+    this._lastMountCheckAt = now;
     const input = this.adapter.findInput(document);
     let anchor = this._findComposerAnchor(document, input);
     if (!anchor) {
@@ -11242,18 +11974,21 @@ class Widgets {
       }
     }
 
-    // Geometry check: verify glance is visually above anchor, adjust if reversed
+    // Geometry check: only adjust if column-reverse moved it visually below
     try {
-      if (typeof window !== 'undefined' && typeof this.glance.host.getBoundingClientRect === 'function' && typeof anchor.getBoundingClientRect === 'function') {
+      if (isColReverse && typeof window !== 'undefined' && typeof this.glance.host.getBoundingClientRect === 'function' && typeof anchor.getBoundingClientRect === 'function') {
         const gRect = this.glance.host.getBoundingClientRect();
         const aRect = anchor.getBoundingClientRect();
         if (gRect.height > 0 && aRect.height > 0 && gRect.top >= aRect.bottom - 4) {
-          anchor.parentElement.insertBefore(this.glance.host, anchor.nextSibling);
+          anchor.parentElement.insertBefore(this.glance.host, anchor);
         }
       }
     } catch (_) {}
 
-    this._syncComposerTheme(anchor, input);
+    if (now - (this._lastThemeSyncAt || 0) >= 2000) {
+      this._lastThemeSyncAt = now;
+      this._syncComposerTheme(anchor, input);
+    }
 
     if (this.settings?.features?.preSendEstimate && input) {
       this.preSendEstimator.attach(input);
@@ -11365,6 +12100,7 @@ class Widgets {
       ready: true
     };
     const data = adapter(vm, this.settings);
+    data.selectorHealth = vm.selectorHealth || null;
     data.history = this._history;
     data.features = this.settings.features;
     data.percentage = vm.percentage;
@@ -11510,19 +12246,38 @@ class Widgets {
       if (!badge) {
         badge = document.createElement('span');
         badge.setAttribute('data-ctx-badge', '');
-        badge.style.cssText = 'flex:none;margin-left:6px;padding:0 5px;border:1.5px solid currentColor;border-radius:4px;font:700 10px/16px system-ui,sans-serif;opacity:1;';
+        badge.style.cssText = 'flex:none;margin-left:auto;padding:1px 6px;border-radius:4px;font:600 10.5px/15px system-ui,sans-serif;white-space:nowrap;flex-shrink:0;';
+        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+          const disp = window.getComputedStyle(a)?.display;
+          if (disp !== 'flex' && disp !== 'inline-flex') {
+            a.style.display = 'flex';
+            a.style.alignItems = 'center';
+            a.style.gap = '6px';
+          }
+        }
+        const firstChild = a.firstElementChild;
+        if (firstChild && firstChild !== badge) {
+          firstChild.style.minWidth = '0';
+          firstChild.style.flex = '1';
+          firstChild.style.overflow = 'hidden';
+          firstChild.style.textOverflow = 'ellipsis';
+          firstChild.style.whiteSpace = 'nowrap';
+        }
         a.appendChild(badge);
       }
       const text = `${u.pct}%`;
       if (badge.textContent !== text) badge.textContent = text;
       badge.title = `Context ${text} full (Context Monitor)`;
-      const borderColor = u.pct > 80 ? '#F87171' : u.pct >= 50 ? '#FBBF24' : '#10A37F';
-      if (badge.style.borderColor !== borderColor) badge.style.borderColor = borderColor;
-      const textColor = this.glance?.host?.style?.getPropertyValue?.('--acm-composer-text') || 'inherit';
-      if (badge.style.color !== textColor) badge.style.color = textColor;
+      const toneColors = u.pct > 80
+        ? { bg: 'rgba(239, 68, 68, 0.16)', fg: '#f87171' }
+        : u.pct >= 50
+          ? { bg: 'rgba(245, 158, 11, 0.16)', fg: '#fbbf24' }
+          : { bg: 'rgba(16, 163, 127, 0.16)', fg: '#34d399' };
+      if (badge.style.backgroundColor !== toneColors.bg) badge.style.backgroundColor = toneColors.bg;
+      if (badge.style.color !== toneColors.fg) badge.style.color = toneColors.fg;
       const activeId = typeof location !== 'undefined' ? chatIdFromHref(location.href) : null;
-      const isActiveRow = a.getAttribute('aria-current') === 'page' || (activeId && id === activeId) || Boolean(a.parentElement?.querySelector?.('button'));
-      badge.style.marginRight = isActiveRow ? '28px' : '0';
+      const isActiveRow = a.getAttribute('aria-current') === 'page' || (activeId && id === activeId);
+      badge.style.marginRight = isActiveRow ? '24px' : '0';
     }
   }
 
@@ -13318,6 +14073,143 @@ function mergeLiveTurns(base, candidates, opts = {}) {
 }
 
 
+  // --- src/providers/common/selector-health.js ---
+  /**
+ * AI Context Monitor - Selector Health Check
+ *
+ * Defines required and optional DOM selectors per provider and evaluates
+ * whether the current page structure matches expectations.
+ * Statuses: OK | DEGRADED | BROKEN.
+ */
+
+const PROVIDER_SELECTORS = Object.freeze({
+  ChatGPT: [
+    {
+      name: 'composer',
+      selector: '#prompt-textarea, [data-testid="prompt-textarea"], div#prompt-textarea, div[contenteditable="true"][id*="prompt"], div[contenteditable="true"][role="textbox"], form [contenteditable="true"], form textarea, textarea[placeholder*="message" i], textarea[placeholder*="ChatGPT" i], textarea[data-id], [data-id="root"] textarea, [data-id="root"] [contenteditable="true"]',
+      purpose: 'Locate chat input box',
+      required: true
+    },
+    {
+      name: 'message_turns',
+      selector: "[data-message-author-role='user'], [data-message-author-role='assistant'], [data-testid^='conversation-turn-']",
+      purpose: 'Read conversation messages',
+      required: false,
+      requiredOnChat: true
+    },
+    {
+      name: 'model_switcher',
+      selector: "button[data-testid='model-switcher-dropdown'], button[aria-haspopup='menu'][data-testid*='model'], [data-testid='model-selector']",
+      purpose: 'Detect active model',
+      required: false
+    }
+  ],
+  Claude: [
+    {
+      name: 'composer',
+      selector: 'div.ProseMirror[contenteditable="true"], [data-testid="chat-input"], fieldset [contenteditable="true"]',
+      purpose: 'Locate chat input box',
+      required: true
+    },
+    {
+      name: 'message_turns',
+      selector: '[data-testid="user-message"], .font-claude-response, .font-claude-message',
+      purpose: 'Read conversation messages',
+      required: false,
+      requiredOnChat: true
+    },
+    {
+      name: 'model_switcher',
+      selector: '[data-testid="model-selector-dropdown"], button[aria-haspopup="menu"]',
+      purpose: 'Detect active model',
+      required: false
+    }
+  ],
+  Gemini: [
+    {
+      name: 'composer',
+      selector: 'rich-textarea [contenteditable="true"], div.ql-editor[contenteditable="true"], [aria-label*="prompt" i], textarea',
+      purpose: 'Locate chat input box',
+      required: true
+    },
+    {
+      name: 'message_turns',
+      selector: 'user-query, model-response',
+      purpose: 'Read conversation messages',
+      required: false,
+      requiredOnChat: true
+    },
+    {
+      name: 'model_switcher',
+      selector: 'bard-mode-switcher button, [data-test-id="bard-mode-menu-button"]',
+      purpose: 'Detect active model',
+      required: false
+    }
+  ]
+});
+
+/**
+ * Checks DOM selector health for a provider.
+ * @param {string} providerName
+ * @param {Document|Element|null} doc
+ * @param {{ hasConversation?: boolean, hasAuthoritativeData?: boolean, hasMessages?: boolean, awaitingData?: boolean }} [opts]
+ * @returns {{
+ *   status: 'OK'|'DEGRADED'|'BROKEN',
+ *   provider: string,
+ *   checkedAt: string,
+ *   missingRequired: string[],
+ *   missingOptional: string[],
+ *   results: Array<{ name: string, purpose: string, required: boolean, found: boolean }>
+ * }}
+ */
+function checkSelectorHealth(providerName, doc, { hasConversation = false, hasAuthoritativeData = false, hasMessages = false, awaitingData = false } = {}) {
+  const checkedAt = new Date().toISOString();
+  const defs = PROVIDER_SELECTORS[providerName] || [];
+  if (!doc || typeof doc.querySelector !== 'function' || defs.length === 0) {
+    return {
+      status: (hasMessages || hasAuthoritativeData || awaitingData) ? 'DEGRADED' : 'BROKEN',
+      provider: String(providerName || 'Unknown'),
+      checkedAt,
+      missingRequired: defs.filter(d => d.required || (d.requiredOnChat && hasConversation && !hasAuthoritativeData && !hasMessages)).map(d => d.name),
+      missingOptional: [],
+      results: []
+    };
+  }
+
+  const missingRequired = [];
+  const missingOptional = [];
+  const results = [];
+
+  for (const def of defs) {
+    const isRequired = Boolean(def.required || (def.requiredOnChat && hasConversation && !hasAuthoritativeData && !hasMessages));
+    let found;
+    try {
+      found = Boolean(doc.querySelector(def.selector));
+    } catch (_) {
+      found = false;
+    }
+    results.push({ name: def.name, purpose: def.purpose, required: isRequired, found });
+    if (!found) {
+      if (isRequired) missingRequired.push(def.name);
+      else missingOptional.push(def.name);
+    }
+  }
+
+  const status = (missingRequired.length > 0 && !hasMessages && !hasAuthoritativeData && !awaitingData)
+    ? 'BROKEN'
+    : ((missingRequired.length > 0 || missingOptional.length > 0) ? 'DEGRADED' : 'OK');
+
+  return {
+    status,
+    provider: String(providerName),
+    checkedAt,
+    missingRequired,
+    missingOptional,
+    results
+  };
+}
+
+
   // --- src/providers/common/coordinator-common.js ---
   /**
  * Context Monitor - pieces shared by the ChatGPT coordinator (content-main.js) and the Claude / Gemini
@@ -13419,6 +14311,7 @@ function addIntelligence(state, { conversationId, awaitingData, attachments, isL
  * Coordinates DOM extraction, model detection, tokenization,
  * context calculation, UI HUD updates, and background messaging.
  */
+
 
 
 
@@ -13780,7 +14673,8 @@ class ContentScriptCoordinator {
       },
       replySelector: "[data-message-author-role='assistant']",
       userSelector: "[data-message-author-role='user']",
-      countTokens: (text) => this.tokenizer.countTokens(text)
+      countTokens: (text) => this.tokenizer.countTokens(text),
+      onRefresh: () => this.refresh()
     });
     this.domObserver = null;
     this.latestState = null;
@@ -14465,8 +15359,21 @@ class ContentScriptCoordinator {
         }));
         this.navRail.setAuthoritativeMessages(userMsgs);
       }
+      const nowMs = Date.now();
+      let selectorHealth = this._lastSelectorHealth;
+      if (!selectorHealth || selectorHealth.status !== 'OK' || (nowMs - (this._lastSelectorHealthAt || 0) >= 2000)) {
+        selectorHealth = checkSelectorHealth('ChatGPT', document, {
+          hasConversation: Boolean(conversationId),
+          hasAuthoritativeData: dataSource === 'authoritative',
+          hasMessages: effectiveMessages.length > 0,
+          awaitingData
+        });
+        this._lastSelectorHealth = selectorHealth;
+        this._lastSelectorHealthAt = nowMs;
+      }
+      contextState.diagnostics.selectorHealth = selectorHealth;
       const tRender = now();
-      this.showState(toWidgetState(contextState, { provider: 'ChatGPT', messages: effectiveMessages }));
+      this.showState(toWidgetState(contextState, { provider: 'ChatGPT', messages: effectiveMessages, selectorHealth }));
       this.perf.record('renderMs', now() - tRender);
       this.perf.record('passMs', now() - tPass);
       // Update latency: from the change on the page / stream chunk to the widget showing it
@@ -14574,6 +15481,73 @@ function invalidateText(node) {
 /** Trust cached text while mutations are being reported (see invalidateText). */
 function trustTextCache(enabled) {
   textTrust.enabled = Boolean(enabled);
+}
+
+/**
+ * Estimates rolling 5-hour session window utilization without counting historical
+ * messages outside the active window. Estimates cap at 99% (never fake a 100% block).
+ */
+function computeRollingSessionWindow({ messages = [], now = Date.now(), storedWindow = null, maxTurns, maxTokens, modelKey = '' }) {
+  const WINDOW_MS = 5 * 3600 * 1000;
+  const userTurns = messages.filter(m => m.role === 'user');
+  const userTurnsWithTime = userTurns.filter(m => m.createdAt && m.createdAt <= now);
+  const recentTurns = userTurnsWithTime.filter(m => m.createdAt > now - WINDOW_MS);
+  const hasActiveStoredWindow = Boolean(storedWindow?.startedAt && (now - storedWindow.startedAt < WINDOW_MS));
+
+  let windowStart = hasActiveStoredWindow ? storedWindow.startedAt : null;
+  if (recentTurns.length > 0) {
+    const earliestRecent = Math.min(...recentTurns.map(t => t.createdAt));
+    windowStart = windowStart ? Math.min(windowStart, earliestRecent) : earliestRecent;
+  }
+  if (!windowStart && userTurnsWithTime.length === 0 && userTurns.length > 0) {
+    windowStart = now;
+  }
+
+  const ready = {
+    limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
+    window: null
+  };
+  if (!windowStart) return ready;
+
+  const resetsAt = windowStart + WINDOW_MS;
+  if (now >= resetsAt) return ready;
+
+  const storedCount = hasActiveStoredWindow ? (storedWindow.messageCount || 0) : 0;
+  const turnsInWindow = userTurnsWithTime.length > 0
+    ? Math.max(recentTurns.length, storedCount)
+    : Math.max(1, storedCount);
+  const chatTokens = messages
+    .filter(m => m.createdAt && m.createdAt >= windowStart)
+    .reduce((sum, m) => sum + (m.tokens || 0), 0);
+  const tokensInWindow = Math.max(chatTokens, hasActiveStoredWindow ? (storedWindow.totalTokens || 0) : 0);
+
+  const turnRatio = turnsInWindow / maxTurns;
+  const tokenRatio = tokensInWindow > 0 ? (tokensInWindow / maxTokens) : 0;
+  const percent = turnsInWindow === 0 && tokensInWindow === 0
+    ? 0
+    : Math.min(99, Math.max(1, Math.round(Math.max(turnRatio, tokenRatio) * 100)));
+
+  return {
+    limit: {
+      id: '5h',
+      key: '5h',
+      label: '5h',
+      used: percent,
+      total: 100,
+      percent,
+      estimated: true,
+      resetsAt,
+      source: 'estimate',
+      turns: turnsInWindow
+    },
+    window: {
+      startedAt: windowStart,
+      resetsAt,
+      messageCount: turnsInWindow,
+      totalTokens: tokensInWindow,
+      model: modelKey
+    }
+  };
 }
 
 /**
@@ -14686,10 +15660,13 @@ const ClaudeProvider = {
 
   isChatRoute(url) {
     try {
-      const path = new URL(String(url || ''), 'https://claude.ai').pathname;
-      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(path);
+      const u = new URL(String(url || ''), 'https://claude.ai');
+      if (/^#settings/i.test(u.hash || '')) return false;
+      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(u.pathname);
     } catch (_) {
-      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(String(url || ''));
+      const s = String(url || '');
+      if (/#settings/i.test(s)) return false;
+      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(s);
     }
   },
 
@@ -14802,6 +15779,7 @@ const ClaudeProvider = {
       : [null, null];
     return {
       ...this.normalizeConversation(conv),
+      rawConversation: conv,
       plan: this.planFromOrganization(orgInfo),
       hidden: this.hiddenContext({ conv, profile, account, project, kb }),
       limits: this.parseUsage(usage)
@@ -15069,78 +16047,12 @@ const ClaudeProvider = {
    * Rolling window rule: 5-hour timer starts from the first prompt sent within the window.
    */
   resolveSessionWindow(messages = [], model = null, now = Date.now(), storedWindow = null) {
-    const WINDOW_MS = 5 * 3600 * 1000;
-    const userTurns = messages.filter(m => m.role === 'user');
-    const userTurnsWithTime = userTurns.filter(m => m.createdAt && m.createdAt <= now);
-    const recentTurns = userTurnsWithTime.filter(m => m.createdAt > now - WINDOW_MS);
-
-    let windowStart = null;
-    if (storedWindow?.startedAt && (now - storedWindow.startedAt < WINDOW_MS)) {
-      windowStart = storedWindow.startedAt;
-    }
-
-    if (recentTurns.length > 0) {
-      const earliestRecent = Math.min(...recentTurns.map(t => t.createdAt));
-      windowStart = windowStart ? Math.min(windowStart, earliestRecent) : earliestRecent;
-    }
-
-    if (!windowStart && userTurns.length > 0) {
-      windowStart = now;
-    }
-
-    if (!windowStart) {
-      return {
-        limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
-        window: null
-      };
-    }
-
-    const resetsAt = windowStart + WINDOW_MS;
-    if (now >= resetsAt) {
-      return {
-        limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
-        window: null
-      };
-    }
-
-    const turnsInWindow = Math.max(1, recentTurns.length, userTurns.length, storedWindow?.messageCount || 1);
-    const chatTokens = messages
-      .filter(m => (!m.createdAt || m.createdAt >= windowStart))
-      .reduce((sum, m) => sum + (m.tokens || 0), 0);
-    const tokensInWindow = Math.max(chatTokens, storedWindow?.totalTokens || 0);
-
     const modelKey = this.modelKey(model) || '';
     const isHaiku = modelKey.includes('haiku');
     const isSonnet = modelKey.includes('sonnet');
     const maxTurns = isHaiku ? 45 : isSonnet ? 20 : 30;
     const maxTokens = isHaiku ? 120000 : isSonnet ? 60000 : 80000;
-
-    const turnRatio = turnsInWindow / maxTurns;
-    const tokenRatio = tokensInWindow > 0 ? (tokensInWindow / maxTokens) : 0;
-    const percent = Math.min(100, Math.max(1, Math.round(Math.max(turnRatio, tokenRatio) * 100)));
-
-    const limit = {
-      id: '5h',
-      key: '5h',
-      label: '5h',
-      used: percent,
-      total: 100,
-      percent,
-      estimated: true,
-      resetsAt,
-      source: 'estimate',
-      turns: turnsInWindow
-    };
-
-    const nextWindow = {
-      startedAt: windowStart,
-      resetsAt,
-      messageCount: turnsInWindow,
-      totalTokens: tokensInWindow,
-      model: modelKey
-    };
-
-    return { limit, window: nextWindow };
+    return computeRollingSessionWindow({ messages, now, storedWindow, maxTurns, maxTokens, modelKey });
   },
 
   /**
@@ -15564,74 +16476,9 @@ const GeminiProvider = {
   /**
    * Computes the rolling 5-hour session window and estimated utilization on Gemini.
    */
-  resolveSessionWindow(messages = [], _model = null, now = Date.now(), storedWindow = null) {
-    const WINDOW_MS = 5 * 3600 * 1000;
-    const userTurns = messages.filter(m => m.role === 'user');
-    const userTurnsWithTime = userTurns.filter(m => m.createdAt && m.createdAt <= now);
-    const recentTurns = userTurnsWithTime.filter(m => m.createdAt > now - WINDOW_MS);
-
-    let windowStart = null;
-    if (storedWindow?.startedAt && (now - storedWindow.startedAt < WINDOW_MS)) {
-      windowStart = storedWindow.startedAt;
-    }
-
-    if (recentTurns.length > 0) {
-      const earliestRecent = Math.min(...recentTurns.map(t => t.createdAt));
-      windowStart = windowStart ? Math.min(windowStart, earliestRecent) : earliestRecent;
-    }
-
-    if (!windowStart && userTurns.length > 0) {
-      windowStart = now;
-    }
-
-    if (!windowStart) {
-      return {
-        limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
-        window: null
-      };
-    }
-
-    const resetsAt = windowStart + WINDOW_MS;
-    if (now >= resetsAt) {
-      return {
-        limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
-        window: null
-      };
-    }
-
-    const turnsInWindow = Math.max(1, recentTurns.length, userTurns.length, storedWindow?.messageCount || 1);
-    const chatTokens = messages
-      .filter(m => (!m.createdAt || m.createdAt >= windowStart))
-      .reduce((sum, m) => sum + (m.tokens || 0), 0);
-    const tokensInWindow = Math.max(chatTokens, storedWindow?.totalTokens || 0);
-
-    const maxTurns = 50;
-    const maxTokens = 150000;
-    const turnRatio = turnsInWindow / maxTurns;
-    const tokenRatio = tokensInWindow > 0 ? (tokensInWindow / maxTokens) : 0;
-    const percent = Math.min(100, Math.max(1, Math.round(Math.max(turnRatio, tokenRatio) * 100)));
-
-    const limit = {
-      id: '5h',
-      key: '5h',
-      label: '5h',
-      used: percent,
-      total: 100,
-      percent,
-      estimated: true,
-      resetsAt,
-      source: 'estimate',
-      turns: turnsInWindow
-    };
-
-    const nextWindow = {
-      startedAt: windowStart,
-      resetsAt,
-      messageCount: turnsInWindow,
-      totalTokens: tokensInWindow
-    };
-
-    return { limit, window: nextWindow };
+  resolveSessionWindow(messages = [], model = null, now = Date.now(), storedWindow = null) {
+    const modelKey = this.modelKey(model) || '';
+    return computeRollingSessionWindow({ messages, now, storedWindow, maxTurns: 50, maxTokens: 150000, modelKey });
   },
 
   // Gemini meters compute, and long chats cost more per message: note it once the chat is this full
@@ -15814,6 +16661,7 @@ function providerForHost(hostname) {
 
 
 
+
 const API_TTL_MS = 60000; // Saved copy stays fresh for a minute; a reply finishing re-reads it at once
 const EMPTY_RETRY_MS = 3000; // A saved copy with no turns yet (brand-new chat) is read again this soon
 const API_BACKOFF_MS = 15000; // After a failed read, wait before trying again (Refresh skips this)
@@ -15857,7 +16705,8 @@ class ProviderCoordinator {
         const { encoding, scale } = this._counting();
         return Math.round(this.tokenizer.countTokens(text, encoding) * scale);
       },
-      onExportClick: () => this.openExportDialog()
+      onExportClick: () => this.openExportDialog(),
+      onRefresh: () => this.refresh()
     });
     this.domObserver = null;
     this.latestState = null;
@@ -15914,6 +16763,7 @@ class ProviderCoordinator {
     this._syncRouteVisibility();
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('popstate', () => this._syncRouteVisibility());
+      window.addEventListener('hashchange', () => this._syncRouteVisibility());
     }
     this.domObserver = new ChatGPTDOMObserver({
       onChange: (event) => this.handleDOMChange(event),
@@ -16031,29 +16881,52 @@ class ProviderCoordinator {
     return diagnosticsSnapshot(this.latestState, currentRef, { provider: this.provider.name });
   }
 
+  buildExportData() {
+    let exportData = null;
+    if (this.provider.name === 'Claude') {
+      const raw = this._api?.result?.rawConversation || this.latestState?.rawConversation;
+      if (raw && Array.isArray(raw.chat_messages)) {
+        exportData = ClaudeMessageParser.parseFromApi(raw, {
+          model: this.latestState?.modelRaw || raw.model,
+          title: raw.name || (typeof document !== 'undefined' ? document.title : '')
+        });
+        exportData.authoritativeTurnCount = this._api?.result?.visibleTurns ?? exportData.messages.length;
+      } else if (typeof document !== 'undefined') {
+        exportData = ClaudeMessageParser.parseFromDom(document, {
+          model: this.latestState?.modelRaw || null
+        });
+        exportData.isPartial = true;
+        exportData.authoritativeTurnCount = this._api?.result?.visibleTurns ?? null;
+      }
+    }
+    if (!exportData) {
+      const rawMsgs = Array.isArray(this._lastViewState?.messages)
+        ? this._lastViewState.messages
+        : (Array.isArray(this.latestState?.tokens?.contextMessages) ? this.latestState.tokens.contextMessages : []);
+      exportData = {
+        title: (typeof document !== 'undefined' ? document.title : '') || `${this.provider.name} Conversation`,
+        provider: this.provider.name,
+        model: this._lastViewState?.model || this.latestState?.modelRaw || 'Unknown',
+        source: this._api?.result ? 'api' : 'dom',
+        isPartial: !this._api?.result,
+        exportedAt: Date.now(),
+        messages: rawMsgs.map((m, i) => ({
+          id: m.id || `msg-${i}`,
+          role: m.role || 'user',
+          text: String(m.text || ''),
+          blocks: m.text ? [{ type: 'paragraph', text: String(m.text) }] : []
+        }))
+      };
+    }
+    return exportData;
+  }
+
   openExportDialog() {
     try {
-      let exportData = null;
-      if (this.provider.name === 'Claude') {
-        const raw = this._api?.result || this.latestState?.rawConversation;
-        if (raw) {
-          exportData = ClaudeMessageParser.parseFromApi(raw);
-        } else if (typeof document !== 'undefined') {
-          exportData = ClaudeMessageParser.parseFromDom(document);
-        }
-      }
-      if (!exportData) {
-        exportData = {
-          title: (typeof document !== 'undefined' ? document.title : '') || 'Conversation',
-          provider: this.provider.name,
-          model: this.latestState?.modelRaw || 'Unknown',
-          source: 'dom',
-          exportedAt: Date.now(),
-          messages: []
-        };
-      }
+      const exportData = this.buildExportData();
       const dialog = new ExportDialog({
-        data: exportData
+        data: exportData,
+        provider: this.provider?.name
       });
       dialog.open();
     } catch (err) {
@@ -16402,7 +17275,20 @@ class ProviderCoordinator {
         }));
         this.navRail.setAuthoritativeMessages(userMsgs);
       }
-      this.showState(toWidgetState(state, { provider: p.name }));
+      const nowMs = Date.now();
+      let selectorHealth = this._lastSelectorHealth;
+      if (!selectorHealth || selectorHealth.status !== 'OK' || (nowMs - (this._lastSelectorHealthAt || 0) >= 2000)) {
+        selectorHealth = checkSelectorHealth(p.name, document, {
+          hasConversation: Boolean(conversationId),
+          hasAuthoritativeData: Boolean(this._api?.result),
+          hasMessages: messages.length > 0,
+          awaitingData: Boolean(state.observables?.awaitingData)
+        });
+        this._lastSelectorHealth = selectorHealth;
+        this._lastSelectorHealthAt = nowMs;
+      }
+      state.diagnostics.selectorHealth = selectorHealth;
+      this.showState(toWidgetState(state, { provider: p.name, selectorHealth }));
       this.syncState(state);
     } catch (err) {
       console.error(`[Context Monitor] ${p.name} extraction error:`, err);

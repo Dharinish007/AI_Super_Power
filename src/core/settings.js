@@ -24,6 +24,7 @@ export const DEFAULT_FEATURES = Object.freeze({
   countdown: true,           // Feature 1: default ON
   alerts: true,              // Feature 2: default ON
   newChatSuggestion: true,   // Feature 3: default ON
+  handoffSuggestion: true,   // Smart Capsule handoff suggestion at 80%+
   biggestItem: false,        // Feature 4: default OFF until verified
   usageHistory: false,       // Feature 5: default OFF until verified
   preSendEstimate: false,    // Feature 6: default OFF until verified
@@ -73,6 +74,7 @@ export function normalizeSettings(raw) {
       countdown: bool(feat.countdown, DEFAULT_FEATURES.countdown),
       alerts: alertsVal,
       newChatSuggestion: bool(feat.newChatSuggestion, DEFAULT_FEATURES.newChatSuggestion),
+      handoffSuggestion: bool(feat.handoffSuggestion, DEFAULT_FEATURES.handoffSuggestion),
       biggestItem: bool(feat.biggestItem, DEFAULT_FEATURES.biggestItem),
       usageHistory: bool(feat.usageHistory, DEFAULT_FEATURES.usageHistory),
       preSendEstimate: bool(feat.preSendEstimate, DEFAULT_FEATURES.preSendEstimate),

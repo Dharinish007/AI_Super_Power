@@ -185,6 +185,8 @@ export function toWidgetState(s, opts = {}) {
   } : {};
 
   const isLowerBound = s.completeness?.isLowerBound ?? (!authoritative && Boolean(s.completeness?.domIsPartial));
+  const selectorHealth = opts.selectorHealth || null;
+  const isBroken = selectorHealth?.status === 'BROKEN' && usedTokens === 0 && !(s.tokens?.contextMessages?.length > 0);
 
   const vm = {
     provider,
@@ -192,11 +194,13 @@ export function toWidgetState(s, opts = {}) {
     model,
     modelFamily,
     plan: tier ? tier.charAt(0).toUpperCase() + tier.slice(1) : null,
-    usedTokens,
-    contextLimit,
-    remainingTokens: contextLimit ? Math.max(0, contextLimit - usedTokens) : null,
-    percentage,
-    limitStatus: contextLimit ? (s.model?.limitStatus === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED') : 'UNKNOWN',
+    usedTokens: isBroken ? null : usedTokens,
+    contextLimit: isBroken ? null : contextLimit,
+    remainingTokens: (!isBroken && contextLimit) ? Math.max(0, contextLimit - usedTokens) : null,
+    percentage: isBroken ? null : percentage,
+    limitStatus: (!isBroken && contextLimit) ? (s.model?.limitStatus === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED') : 'UNKNOWN',
+    limitEvidenceType: (!isBroken && contextLimit) ? (s.limit?.evidenceType || (s.model?.limitStatus === 'VERIFIED' ? 'OBSERVED' : 'ESTIMATED')) : 'UNKNOWN',
+    selectorHealth,
     confidence,
     confidenceLevel: s.confidence?.level || 'LOW',
     evidence: (s.confidence?.factors || []).map(f => ({ ok: f.type === 'positive', text: f.text })),

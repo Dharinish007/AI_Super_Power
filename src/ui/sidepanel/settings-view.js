@@ -12,7 +12,7 @@ import { CONTEXT_FIELDS, writeSettings, resetSettings } from '../../core/setting
  * @param {{ storage: Object }} opts chrome.storage.local (or a fake)
  * @returns {{ el: HTMLElement, update: (settings: Object) => void }} `update` shows the stored settings
  */
-export function SettingsView(parent, { storage }) {
+export function SettingsView(parent, { storage, onExportDiagnostics = null }) {
   const el = h('div', 'body settings', parent);
   const inputs = [];
   // One write at a time: each read-modify-write starts from the previous one's result
@@ -48,6 +48,7 @@ export function SettingsView(parent, { storage }) {
   check(f, 'Reset countdown (live updates every 60s)', s => s.features.countdown, v => ({ features: { countdown: v } }));
   check(f, 'Threshold alerts at 80% with hysteresis', s => s.features.alerts, v => ({ features: { alerts: v }, context: { alerts: v } }));
   check(f, 'Suggest new chat in drawer at 80%+ context', s => s.features.newChatSuggestion, v => ({ features: { newChatSuggestion: v } }));
+  check(f, 'Smart Capsule handoff suggestion at 80%+', s => s.features.handoffSuggestion, v => ({ features: { handoffSuggestion: v } }));
   check(f, 'Show biggest item in drawer', s => s.features.biggestItem, v => ({ features: { biggestItem: v } }));
   check(f, 'Record usage history and sparkline', s => s.features.usageHistory, v => ({ features: { usageHistory: v } }));
   check(f, 'Pre-send draft token estimate', s => s.features.preSendEstimate, v => ({ features: { preSendEstimate: v } }));
@@ -64,6 +65,13 @@ export function SettingsView(parent, { storage }) {
   for (const t of ['auto', 'dark', 'light']) radio(d, 'theme', t, `Theme: ${t}`, s => s.display.theme, v => ({ display: { theme: v } }));
   check(d, 'Compact numbers (61.3K)', s => s.display.compact, v => ({ display: { compact: v } }));
   check(d, 'Usage % next to chats in the sidebar', s => s.display.badges, v => ({ display: { badges: v } }));
+
+  const diag = group('Diagnostics');
+  const exportDiagBtn = textButton(diag, 'Export diagnostics (JSON)', async () => {
+    if (typeof onExportDiagnostics === 'function') await onExportDiagnostics();
+  });
+  exportDiagBtn.style.marginTop = '4px';
+  h('div', 'fine', diag, 'Contains no chat content.');
 
   const r = group('Reset');
   const resetBtn = textButton(r, 'Reset all settings to defaults', async () => {

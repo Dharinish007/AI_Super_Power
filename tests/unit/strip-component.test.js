@@ -387,6 +387,38 @@ export async function runStripComponentTests() {
       /\d+h\s+\d+m\s+\d+s/.test(sessionResetText) && /\b(AM|PM)\b/i.test(sessionResetText) && !/resets/i.test(sessionResetText)
     );
 
+    // Level 1 mini bar + Level 2 Context Monitor popover + Level 3 drawer
+    assert('Level 1 compact indicator updates mini usage bar width',
+      comp.ctxMiniFill && comp.ctxMiniFill.style.width === '20%');
+
+    comp.ctxRingWrap.dispatchEvent({ type: 'click', stopPropagation() {} });
+    const popHtml = comp.ctxPopover.textContent;
+    assert('Level 2 popover opens on click with Context Monitor overview, remaining, and categories',
+      !comp.ctxPopover.classList.contains('hide') &&
+      popHtml.includes('Context Monitor') &&
+      popHtml.includes('20%') &&
+      popHtml.includes('Remaining capacity') &&
+      popHtml.includes('System') &&
+      popHtml.includes('You') &&
+      popHtml.includes('Claude') &&
+      !popHtml.includes('Hidden')
+    );
+
+    const firstCatBtn = comp.ctxPopover.querySelector('.cm-cat-btn');
+    firstCatBtn?.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert('Category row expands on click and updates aria-expanded',
+      firstCatBtn?.getAttribute('aria-expanded') === 'true');
+
+    const detailsBtn = comp.ctxPopover.querySelector('.cm-action-btn');
+    detailsBtn?.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert('Details button opens Level 3 drawer, hides popover, and shows empty history + separate quotas',
+      comp.drawerOpen === true &&
+      comp.ctxPopover.classList.contains('hide') &&
+      !comp.dHistoryEmpty.classList.contains('hide') &&
+      !comp.dQuotasRow.classList.contains('hide') &&
+      comp.dQuotasRow.textContent.includes('Session: 10%')
+    );
+
   } finally {
     globalThis.document = origDoc;
   }

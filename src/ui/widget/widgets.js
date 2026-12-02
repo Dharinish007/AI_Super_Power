@@ -148,7 +148,8 @@ export class Widgets {
       replySelector: adapter.replySelector || null,
       userSelector: adapter.userSelector || null,
       countTokens: adapter.countTokens || null,
-      onExportClick: adapter.onExportClick || null
+      onExportClick: adapter.onExportClick || null,
+      onRefresh: typeof adapter.onRefresh === 'function' ? adapter.onRefresh : null
     };
     this.page = createPage({ ...this.adapter, getLimits: () => this.vm?.limits || [] });
     this.settings = normalizeSettings();
@@ -208,14 +209,24 @@ export class Widgets {
       });
     } catch (_) {}
     this._badgeObserver = new MutationObserver(() => {
-      this._ensureGlanceMounted();
       if (this._badgeTimer) return;
-      this._badgeTimer = setTimeout(() => { this._badgeTimer = null; this._paintBadges(); }, 400);
+      this._badgeTimer = setTimeout(() => {
+        this._badgeTimer = null;
+        this._ensureGlanceMounted();
+        this._paintBadges();
+      }, 400);
     });
     this._badgeObserver.observe(document.body || document.documentElement, { childList: true, subtree: true });
 
     try {
-      this._themeObserver = new MutationObserver(() => this._render());
+      this._themeObserver = new MutationObserver(() => {
+        clearTimeout(this._themeTimer);
+        this._themeTimer = setTimeout(() => {
+          this._themeTimer = null;
+          this._lastThemeSyncAt = 0;
+          this._render();
+        }, 200);
+      });
       if (document.documentElement) {
         this._themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
       }
@@ -276,6 +287,15 @@ export class Widgets {
         } else {
           this._openExportDialog();
         }
+      },
+      onRefresh: () => {
+        if (this.adapter.onRefresh) this.adapter.onRefresh();
+      },
+      onHideStrip: () => {
+        this.settings.widgets.context.enabled = false;
+        this._render();
+        const st = this._storage();
+        if (st) writeSettings(st, { widgets: { context: { enabled: false } } }).catch(() => {});
       }
     });
 
@@ -297,7 +317,7 @@ export class Widgets {
   _openExportDialog() {
     try {
       let exportData = null;
-      if (typeof ClaudeMessageParser !== 'undefined') {
+      if (this.adapter.provider === 'Claude' && typeof ClaudeMessageParser !== 'undefined') {
         const raw = this.latestState?.rawConversation;
         if (raw) {
           exportData = ClaudeMessageParser.parseFromApi(raw);
@@ -306,10 +326,19 @@ export class Widgets {
         }
       }
       if (!exportData) {
+        const rawMsgs = Array.isArray(this.vm?.messages) ? this.vm.messages : [];
         exportData = {
-          title: (typeof document !== 'undefined' ? document.title : '') || 'Conversation',
+          title: (typeof document !== 'undefined' ? document.title : '') || `${this.adapter.provider || 'AI'} Conversation`,
           provider: this.adapter.provider || 'AI',
-          messages: []
+          model: this.vm?.model || 'Unknown',
+          source: this.vm?.source === 'authoritative' || this.vm?.source === 'api' ? 'api' : 'dom',
+          exportedAt: Date.now(),
+          messages: rawMsgs.map((m, i) => ({
+            id: m.id || `msg-${i}`,
+            role: m.role || 'user',
+            text: String(m.text || ''),
+            blocks: m.text ? [{ type: 'paragraph', text: String(m.text) }] : []
+          }))
         };
       }
       const dialog = new ExportDialog({
@@ -432,6 +461,11 @@ export class Widgets {
 
   _ensureGlanceMounted() {
     if (!this.glance || typeof document === 'undefined') return;
+    const now = Date.now();
+    if (this.glance.host.isConnected && this.glance.host.parentElement && (now - (this._lastMountCheckAt || 0) < 1000)) {
+      return;
+    }
+    this._lastMountCheckAt = now;
     const input = this.adapter.findInput(document);
     let anchor = this._findComposerAnchor(document, input);
     if (!anchor) {
@@ -470,18 +504,21 @@ export class Widgets {
       }
     }
 
-    // Geometry check: verify glance is visually above anchor, adjust if reversed
+    // Geometry check: only adjust if column-reverse moved it visually below
     try {
-      if (typeof window !== 'undefined' && typeof this.glance.host.getBoundingClientRect === 'function' && typeof anchor.getBoundingClientRect === 'function') {
+      if (isColReverse && typeof window !== 'undefined' && typeof this.glance.host.getBoundingClientRect === 'function' && typeof anchor.getBoundingClientRect === 'function') {
         const gRect = this.glance.host.getBoundingClientRect();
         const aRect = anchor.getBoundingClientRect();
         if (gRect.height > 0 && aRect.height > 0 && gRect.top >= aRect.bottom - 4) {
-          anchor.parentElement.insertBefore(this.glance.host, anchor.nextSibling);
+          anchor.parentElement.insertBefore(this.glance.host, anchor);
         }
       }
     } catch (_) {}
 
-    this._syncComposerTheme(anchor, input);
+    if (now - (this._lastThemeSyncAt || 0) >= 2000) {
+      this._lastThemeSyncAt = now;
+      this._syncComposerTheme(anchor, input);
+    }
 
     if (this.settings?.features?.preSendEstimate && input) {
       this.preSendEstimator.attach(input);
@@ -593,6 +630,7 @@ export class Widgets {
       ready: true
     };
     const data = adapter(vm, this.settings);
+    data.selectorHealth = vm.selectorHealth || null;
     data.history = this._history;
     data.features = this.settings.features;
     data.percentage = vm.percentage;
@@ -738,19 +776,38 @@ export class Widgets {
       if (!badge) {
         badge = document.createElement('span');
         badge.setAttribute('data-ctx-badge', '');
-        badge.style.cssText = 'flex:none;margin-left:6px;padding:0 5px;border:1.5px solid currentColor;border-radius:4px;font:700 10px/16px system-ui,sans-serif;opacity:1;';
+        badge.style.cssText = 'flex:none;margin-left:auto;padding:1px 6px;border-radius:4px;font:600 10.5px/15px system-ui,sans-serif;white-space:nowrap;flex-shrink:0;';
+        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+          const disp = window.getComputedStyle(a)?.display;
+          if (disp !== 'flex' && disp !== 'inline-flex') {
+            a.style.display = 'flex';
+            a.style.alignItems = 'center';
+            a.style.gap = '6px';
+          }
+        }
+        const firstChild = a.firstElementChild;
+        if (firstChild && firstChild !== badge) {
+          firstChild.style.minWidth = '0';
+          firstChild.style.flex = '1';
+          firstChild.style.overflow = 'hidden';
+          firstChild.style.textOverflow = 'ellipsis';
+          firstChild.style.whiteSpace = 'nowrap';
+        }
         a.appendChild(badge);
       }
       const text = `${u.pct}%`;
       if (badge.textContent !== text) badge.textContent = text;
       badge.title = `Context ${text} full (Context Monitor)`;
-      const borderColor = u.pct > 80 ? '#F87171' : u.pct >= 50 ? '#FBBF24' : '#10A37F';
-      if (badge.style.borderColor !== borderColor) badge.style.borderColor = borderColor;
-      const textColor = this.glance?.host?.style?.getPropertyValue?.('--acm-composer-text') || 'inherit';
-      if (badge.style.color !== textColor) badge.style.color = textColor;
+      const toneColors = u.pct > 80
+        ? { bg: 'rgba(239, 68, 68, 0.16)', fg: '#f87171' }
+        : u.pct >= 50
+          ? { bg: 'rgba(245, 158, 11, 0.16)', fg: '#fbbf24' }
+          : { bg: 'rgba(16, 163, 127, 0.16)', fg: '#34d399' };
+      if (badge.style.backgroundColor !== toneColors.bg) badge.style.backgroundColor = toneColors.bg;
+      if (badge.style.color !== toneColors.fg) badge.style.color = toneColors.fg;
       const activeId = typeof location !== 'undefined' ? chatIdFromHref(location.href) : null;
-      const isActiveRow = a.getAttribute('aria-current') === 'page' || (activeId && id === activeId) || Boolean(a.parentElement?.querySelector?.('button'));
-      badge.style.marginRight = isActiveRow ? '28px' : '0';
+      const isActiveRow = a.getAttribute('aria-current') === 'page' || (activeId && id === activeId);
+      badge.style.marginRight = isActiveRow ? '24px' : '0';
     }
   }
 

@@ -14,6 +14,7 @@ import { connectPanel, panelStatus, isSupportedUrl, PAGE_CALLS } from '../../cor
 import { readSettings, SETTINGS_KEY } from '../../core/settings.js';
 import { CAPSULES_KEY, CAPSULE_HANDOFF_KEY, SKILLS_KEY } from '../../core/capsule.js';
 import { formatChatExport } from '../widget/widget-state.js';
+import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-export.js';
 
 (async () => {
   const TABS = [ // Adding a feature = one entry here (+ a Settings section)
@@ -66,7 +67,7 @@ import { formatChatExport } from '../widget/widget-state.js';
     return [t.id, b];
   }));
   const empty = h('div', 'empty', root);
-  const ctxView = ContextView(root, { settings, actions: {
+  const ctxView = ContextView(root, { settings, storage, actions: {
     refresh: () => link?.call('refresh'),
     copyDiagnostics: async () => {
       try {
@@ -86,19 +87,30 @@ import { formatChatExport } from '../widget/widget-state.js';
   } });
   const caps = CapsulePanel(root, { kind: 'capsule', storage, page, toast, reveal: () => select('capsules') });
   const skills = CapsulePanel(root, { kind: 'skill', storage, page, toast, reveal: () => select('skills') });
-  const settingsView = SettingsView(root, { storage });
+  const settingsView = SettingsView(root, {
+    storage,
+    onExportDiagnostics: async () => {
+      let diagnostics = null;
+      try {
+        if (link) diagnostics = await link.call('diagnostics');
+      } catch (_) {}
+      const report = buildDiagnosticsReport({
+        extensionVersion: chrome?.runtime?.getManifest?.()?.version || '1.1.0',
+        provider: link?.page?.provider || vm?.provider || 'Unknown',
+        url: tabInfo.url,
+        vm,
+        diagnostics
+      });
+      download(root, 'ai-context-monitor-diagnostics', 'json', JSON.stringify(report, null, 2), 'application/json');
+      toast('Diagnostics exported (no chat content)');
+    }
+  });
 
   const refreshTabVisibility = async () => {
     try {
-      const data = await storage.get([CAPSULES_KEY, SKILLS_KEY]);
-      const hasCapsules = Array.isArray(data?.[CAPSULES_KEY]) && data[CAPSULES_KEY].length > 0;
-      const hasSkills = Array.isArray(data?.[SKILLS_KEY]) && data[SKILLS_KEY].length > 0;
-      show(tabBtns.capsules, hasCapsules);
-      show(tabBtns.skills, hasSkills);
-      if ((active === 'capsules' && !hasCapsules) || (active === 'skills' && !hasSkills)) {
-        active = 'context';
-        render();
-      }
+      await storage.get([CAPSULES_KEY, SKILLS_KEY]);
+      show(tabBtns.capsules, true);
+      show(tabBtns.skills, true);
     } catch (_) {}
   };
   refreshTabVisibility();

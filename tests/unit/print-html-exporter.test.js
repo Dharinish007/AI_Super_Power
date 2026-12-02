@@ -123,8 +123,8 @@ export function runPrintHtmlExporterTests() {
       !docNoHeader.includes('class="export-header"'));
 
     // Button & Script check
-    assert('toPrintHtml includes Print button with window.print()',
-      emptyDoc.includes('onclick="window.print()"'));
+    assert('toPrintHtml includes Print button without inline onclick handler',
+      emptyDoc.includes('class="print-button"') && !emptyDoc.includes('onclick='));
 
     assert('toPrintHtml contains ZERO auto-print script tags',
       !emptyDoc.includes('<script>window.print()</script>') && !emptyDoc.includes('onload='));
@@ -186,6 +186,30 @@ export function runPrintHtmlExporterTests() {
       longHtml.includes('Yes, all requirements and architecture decisions are finalized and validated.') &&
       longHtml.includes('ClickHouse Cluster') &&
       dur < 100);
+
+    // Completeness header: API success vs DOM fallback
+    const apiHeaderHtml = toPrintHtml({
+      title: 'API Header Test',
+      provider: 'Claude',
+      source: 'api',
+      authoritativeTurnCount: 10,
+      messages: [
+        { role: 'user', blocks: [{ type: 'paragraph', text: 'u1' }] },
+        { role: 'assistant', blocks: [{ type: 'paragraph', text: 'a1' }] }
+      ]
+    });
+    assert('toPrintHtml renders "Exported N of M messages, source: API" for API exports',
+      apiHeaderHtml.includes('Exported 2 of 10 messages, source: API'));
+
+    const domHeaderHtml = toPrintHtml({
+      title: 'DOM Fallback Test',
+      provider: 'Claude',
+      source: 'dom',
+      isPartial: true,
+      messages: [{ role: 'user', blocks: [{ type: 'paragraph', text: 'u1' }] }]
+    });
+    assert('toPrintHtml renders "Partial, DOM fallback" for forced API failure fallback',
+      domHeaderHtml.includes('Partial, DOM fallback'));
   }
 
   return { passed, failed };

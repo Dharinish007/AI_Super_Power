@@ -32,7 +32,9 @@ const filesToInclude = [...new Set([
   ...Object.values(manifest.icons),
   ...Object.values(manifest.action?.default_icon || {}),
   ...(manifest.web_accessible_resources || []).flatMap(w => w.resources),
-  ...(manifest.side_panel ? [manifest.side_panel.default_path, path.posix.join(path.posix.dirname(manifest.side_panel.default_path), 'sidepanel.js')] : [])
+  ...(manifest.side_panel ? [manifest.side_panel.default_path, path.posix.join(path.posix.dirname(manifest.side_panel.default_path), 'sidepanel.js')] : []),
+  'export/export.html',
+  'export/export.js'
 ])];
 
 // Verify all files exist

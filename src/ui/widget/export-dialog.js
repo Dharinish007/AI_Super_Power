@@ -31,8 +31,12 @@ export function downloadFile(content, filename, mimeType) {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    if (typeof document !== 'undefined' && document.body && a.parentNode) {
+      document.body.removeChild(a);
+    }
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
   }, 100);
 }
 
@@ -260,13 +264,17 @@ export class ExportDialog {
       downloadFile(md, `${slug}.md`, 'text/markdown;charset=utf-8');
     } else if (this.selectedFormat === 'pdf') {
       const html = toPrintHtml(this.data);
-      const win = window.open('', '_blank');
-      if (win) {
-        win.document.open();
-        win.document.write(html);
-        win.document.close();
+      if (this.data?.provider === 'Claude') {
+        this._openClaudePrintTab(html, slug);
       } else {
-        downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
+        const win = window.open('', '_blank');
+        if (win) {
+          win.document.open();
+          win.document.write(html);
+          win.document.close();
+        } else {
+          downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
+        }
       }
     } else if (this.selectedFormat === 'excel') {
       const xlsx = toExcel(this.data, this.tables);
@@ -274,6 +282,30 @@ export class ExportDialog {
     }
 
     this.close();
+  }
+
+  _openClaudePrintTab(html, slug) {
+    const fallback = (reason) => {
+      console.warn(`[AI Context Monitor] Print tab unavailable (${reason}); downloading HTML fallback.`);
+      downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
+    };
+    const send = typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function'
+      ? chrome.runtime.sendMessage.bind(chrome.runtime)
+      : null;
+    if (!send) {
+      fallback('runtime unavailable');
+      return;
+    }
+    try {
+      send({ type: 'OPEN_EXPORT_TAB', payload: { html } }, (res) => {
+        const lastErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
+        if (lastErr || !res?.success) {
+          fallback(lastErr?.message || res?.error || 'tab open failed');
+        }
+      });
+    } catch (err) {
+      fallback(err?.message || 'sendMessage threw');
+    }
   }
 
   /**

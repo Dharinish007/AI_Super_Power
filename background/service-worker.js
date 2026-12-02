@@ -50,8 +50,34 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (chrome.action) chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
 });
 
-// Context updates from content scripts: { percentage, awaitingData }
+const EXPORT_STORAGE_KEY = 'export:pending';
+
+// Context updates and export-tab handoff from content scripts
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'OPEN_EXPORT_TAB') {
+    const html = message.payload?.html;
+    if (typeof html !== 'string' || !html) {
+      sendResponse({ success: false, error: 'Missing export HTML' });
+      return false;
+    }
+    (async () => {
+      try {
+        if (!chrome.storage?.session || !chrome.tabs?.create) {
+          sendResponse({ success: false, error: 'Session storage or tabs API unavailable' });
+          return;
+        }
+        await chrome.storage.session.set({
+          [EXPORT_STORAGE_KEY]: { html, createdAt: Date.now() }
+        });
+        await chrome.tabs.create({ url: chrome.runtime.getURL('export/export.html') });
+        sendResponse({ success: true });
+      } catch (err) {
+        sendResponse({ success: false, error: err?.message || 'Failed to open export tab' });
+      }
+    })();
+    return true; // Keep channel open for async response
+  }
+
   if (message?.type !== 'CONTEXT_UPDATED') return false;
 
   // Blank while the conversation is still loading, never "0%"

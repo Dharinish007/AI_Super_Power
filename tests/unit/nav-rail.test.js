@@ -251,6 +251,15 @@ export async function runNavRailTests() {
     gemDet.ok && gemDet.messages.length === 1 && gemDet.messages[0].label === 'Gemini prompt 1'
   );
 
+  // 8. Empty /new route hides rail instead of showing fallback error
+  const newWin = { innerWidth: 1280, innerHeight: 800, location: { pathname: '/new' }, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false }) };
+  const newRail = new ClaudeNavRail({ document: createMockDocument(), window: newWin });
+  newRail.mount();
+  assert('Empty /new route hides rail host and fallback error',
+    newRail.host.style.display === 'none' && newRail.fallbackEl.hidden === true
+  );
+  newRail.destroy();
+
   rail.destroy();
   console.log(`  Message Navigation Rail Results: ${passed} passed, ${failed} failed`);
   return { passed, failed };

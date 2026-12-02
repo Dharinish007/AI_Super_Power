@@ -29,6 +29,73 @@ export function trustTextCache(enabled) {
 }
 
 /**
+ * Estimates rolling 5-hour session window utilization without counting historical
+ * messages outside the active window. Estimates cap at 99% (never fake a 100% block).
+ */
+function computeRollingSessionWindow({ messages = [], now = Date.now(), storedWindow = null, maxTurns, maxTokens, modelKey = '' }) {
+  const WINDOW_MS = 5 * 3600 * 1000;
+  const userTurns = messages.filter(m => m.role === 'user');
+  const userTurnsWithTime = userTurns.filter(m => m.createdAt && m.createdAt <= now);
+  const recentTurns = userTurnsWithTime.filter(m => m.createdAt > now - WINDOW_MS);
+  const hasActiveStoredWindow = Boolean(storedWindow?.startedAt && (now - storedWindow.startedAt < WINDOW_MS));
+
+  let windowStart = hasActiveStoredWindow ? storedWindow.startedAt : null;
+  if (recentTurns.length > 0) {
+    const earliestRecent = Math.min(...recentTurns.map(t => t.createdAt));
+    windowStart = windowStart ? Math.min(windowStart, earliestRecent) : earliestRecent;
+  }
+  if (!windowStart && userTurnsWithTime.length === 0 && userTurns.length > 0) {
+    windowStart = now;
+  }
+
+  const ready = {
+    limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
+    window: null
+  };
+  if (!windowStart) return ready;
+
+  const resetsAt = windowStart + WINDOW_MS;
+  if (now >= resetsAt) return ready;
+
+  const storedCount = hasActiveStoredWindow ? (storedWindow.messageCount || 0) : 0;
+  const turnsInWindow = userTurnsWithTime.length > 0
+    ? Math.max(recentTurns.length, storedCount)
+    : Math.max(1, storedCount);
+  const chatTokens = messages
+    .filter(m => m.createdAt && m.createdAt >= windowStart)
+    .reduce((sum, m) => sum + (m.tokens || 0), 0);
+  const tokensInWindow = Math.max(chatTokens, hasActiveStoredWindow ? (storedWindow.totalTokens || 0) : 0);
+
+  const turnRatio = turnsInWindow / maxTurns;
+  const tokenRatio = tokensInWindow > 0 ? (tokensInWindow / maxTokens) : 0;
+  const percent = turnsInWindow === 0 && tokensInWindow === 0
+    ? 0
+    : Math.min(99, Math.max(1, Math.round(Math.max(turnRatio, tokenRatio) * 100)));
+
+  return {
+    limit: {
+      id: '5h',
+      key: '5h',
+      label: '5h',
+      used: percent,
+      total: 100,
+      percent,
+      estimated: true,
+      resetsAt,
+      source: 'estimate',
+      turns: turnsInWindow
+    },
+    window: {
+      startedAt: windowStart,
+      resetsAt,
+      messageCount: turnsInWindow,
+      totalTokens: tokensInWindow,
+      model: modelKey
+    }
+  };
+}
+
+/**
  * Visible text of a message element without UI chrome (buttons, screen-reader labels, thinking).
  * @param {Element} el
  * @param {string} removeSelector
@@ -138,10 +205,13 @@ export const ClaudeProvider = {
 
   isChatRoute(url) {
     try {
-      const path = new URL(String(url || ''), 'https://claude.ai').pathname;
-      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(path);
+      const u = new URL(String(url || ''), 'https://claude.ai');
+      if (/^#settings/i.test(u.hash || '')) return false;
+      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(u.pathname);
     } catch (_) {
-      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(String(url || ''));
+      const s = String(url || '');
+      if (/#settings/i.test(s)) return false;
+      return /^\/(?:chat\/[^/]+|new)(?:\/|$)/i.test(s);
     }
   },
 
@@ -254,6 +324,7 @@ export const ClaudeProvider = {
       : [null, null];
     return {
       ...this.normalizeConversation(conv),
+      rawConversation: conv,
       plan: this.planFromOrganization(orgInfo),
       hidden: this.hiddenContext({ conv, profile, account, project, kb }),
       limits: this.parseUsage(usage)
@@ -521,78 +592,12 @@ export const ClaudeProvider = {
    * Rolling window rule: 5-hour timer starts from the first prompt sent within the window.
    */
   resolveSessionWindow(messages = [], model = null, now = Date.now(), storedWindow = null) {
-    const WINDOW_MS = 5 * 3600 * 1000;
-    const userTurns = messages.filter(m => m.role === 'user');
-    const userTurnsWithTime = userTurns.filter(m => m.createdAt && m.createdAt <= now);
-    const recentTurns = userTurnsWithTime.filter(m => m.createdAt > now - WINDOW_MS);
-
-    let windowStart = null;
-    if (storedWindow?.startedAt && (now - storedWindow.startedAt < WINDOW_MS)) {
-      windowStart = storedWindow.startedAt;
-    }
-
-    if (recentTurns.length > 0) {
-      const earliestRecent = Math.min(...recentTurns.map(t => t.createdAt));
-      windowStart = windowStart ? Math.min(windowStart, earliestRecent) : earliestRecent;
-    }
-
-    if (!windowStart && userTurns.length > 0) {
-      windowStart = now;
-    }
-
-    if (!windowStart) {
-      return {
-        limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
-        window: null
-      };
-    }
-
-    const resetsAt = windowStart + WINDOW_MS;
-    if (now >= resetsAt) {
-      return {
-        limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
-        window: null
-      };
-    }
-
-    const turnsInWindow = Math.max(1, recentTurns.length, userTurns.length, storedWindow?.messageCount || 1);
-    const chatTokens = messages
-      .filter(m => (!m.createdAt || m.createdAt >= windowStart))
-      .reduce((sum, m) => sum + (m.tokens || 0), 0);
-    const tokensInWindow = Math.max(chatTokens, storedWindow?.totalTokens || 0);
-
     const modelKey = this.modelKey(model) || '';
     const isHaiku = modelKey.includes('haiku');
     const isSonnet = modelKey.includes('sonnet');
     const maxTurns = isHaiku ? 45 : isSonnet ? 20 : 30;
     const maxTokens = isHaiku ? 120000 : isSonnet ? 60000 : 80000;
-
-    const turnRatio = turnsInWindow / maxTurns;
-    const tokenRatio = tokensInWindow > 0 ? (tokensInWindow / maxTokens) : 0;
-    const percent = Math.min(100, Math.max(1, Math.round(Math.max(turnRatio, tokenRatio) * 100)));
-
-    const limit = {
-      id: '5h',
-      key: '5h',
-      label: '5h',
-      used: percent,
-      total: 100,
-      percent,
-      estimated: true,
-      resetsAt,
-      source: 'estimate',
-      turns: turnsInWindow
-    };
-
-    const nextWindow = {
-      startedAt: windowStart,
-      resetsAt,
-      messageCount: turnsInWindow,
-      totalTokens: tokensInWindow,
-      model: modelKey
-    };
-
-    return { limit, window: nextWindow };
+    return computeRollingSessionWindow({ messages, now, storedWindow, maxTurns, maxTokens, modelKey });
   },
 
   /**
@@ -1016,74 +1021,9 @@ export const GeminiProvider = {
   /**
    * Computes the rolling 5-hour session window and estimated utilization on Gemini.
    */
-  resolveSessionWindow(messages = [], _model = null, now = Date.now(), storedWindow = null) {
-    const WINDOW_MS = 5 * 3600 * 1000;
-    const userTurns = messages.filter(m => m.role === 'user');
-    const userTurnsWithTime = userTurns.filter(m => m.createdAt && m.createdAt <= now);
-    const recentTurns = userTurnsWithTime.filter(m => m.createdAt > now - WINDOW_MS);
-
-    let windowStart = null;
-    if (storedWindow?.startedAt && (now - storedWindow.startedAt < WINDOW_MS)) {
-      windowStart = storedWindow.startedAt;
-    }
-
-    if (recentTurns.length > 0) {
-      const earliestRecent = Math.min(...recentTurns.map(t => t.createdAt));
-      windowStart = windowStart ? Math.min(windowStart, earliestRecent) : earliestRecent;
-    }
-
-    if (!windowStart && userTurns.length > 0) {
-      windowStart = now;
-    }
-
-    if (!windowStart) {
-      return {
-        limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
-        window: null
-      };
-    }
-
-    const resetsAt = windowStart + WINDOW_MS;
-    if (now >= resetsAt) {
-      return {
-        limit: { id: '5h', key: '5h', label: '5h', used: 0, total: 100, percent: 0, estimated: true, resetsAt: null, source: 'estimate', note: '0% · 5h window ready' },
-        window: null
-      };
-    }
-
-    const turnsInWindow = Math.max(1, recentTurns.length, userTurns.length, storedWindow?.messageCount || 1);
-    const chatTokens = messages
-      .filter(m => (!m.createdAt || m.createdAt >= windowStart))
-      .reduce((sum, m) => sum + (m.tokens || 0), 0);
-    const tokensInWindow = Math.max(chatTokens, storedWindow?.totalTokens || 0);
-
-    const maxTurns = 50;
-    const maxTokens = 150000;
-    const turnRatio = turnsInWindow / maxTurns;
-    const tokenRatio = tokensInWindow > 0 ? (tokensInWindow / maxTokens) : 0;
-    const percent = Math.min(100, Math.max(1, Math.round(Math.max(turnRatio, tokenRatio) * 100)));
-
-    const limit = {
-      id: '5h',
-      key: '5h',
-      label: '5h',
-      used: percent,
-      total: 100,
-      percent,
-      estimated: true,
-      resetsAt,
-      source: 'estimate',
-      turns: turnsInWindow
-    };
-
-    const nextWindow = {
-      startedAt: windowStart,
-      resetsAt,
-      messageCount: turnsInWindow,
-      totalTokens: tokensInWindow
-    };
-
-    return { limit, window: nextWindow };
+  resolveSessionWindow(messages = [], model = null, now = Date.now(), storedWindow = null) {
+    const modelKey = this.modelKey(model) || '';
+    return computeRollingSessionWindow({ messages, now, storedWindow, maxTurns: 50, maxTokens: 150000, modelKey });
   },
 
   // Gemini meters compute, and long chats cost more per message: note it once the chat is this full

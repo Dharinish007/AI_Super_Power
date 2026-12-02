@@ -21,6 +21,7 @@ import { ConversationClient } from '../chatgpt/conversation-client.js';
 import { ChatGPTDOMObserver } from '../chatgpt/chatgpt-dom.js';
 import { RequestObserver } from '../../../network/request-observer.js';
 import { badgeSender, conversationRef, diagnosticsSnapshot, limitEvidence, addIntelligence } from './coordinator-common.js';
+import { checkSelectorHealth } from './selector-health.js';
 import { formatTokens } from '../../ui/shared/formatters.js';
 import { ClaudeNavRail } from '../../features/nav-rail/nav-rail.js';
 
@@ -365,7 +366,8 @@ export class ContentScriptCoordinator {
       },
       replySelector: "[data-message-author-role='assistant']",
       userSelector: "[data-message-author-role='user']",
-      countTokens: (text) => this.tokenizer.countTokens(text)
+      countTokens: (text) => this.tokenizer.countTokens(text),
+      onRefresh: () => this.refresh()
     });
     this.domObserver = null;
     this.latestState = null;
@@ -1050,8 +1052,21 @@ export class ContentScriptCoordinator {
         }));
         this.navRail.setAuthoritativeMessages(userMsgs);
       }
+      const nowMs = Date.now();
+      let selectorHealth = this._lastSelectorHealth;
+      if (!selectorHealth || selectorHealth.status !== 'OK' || (nowMs - (this._lastSelectorHealthAt || 0) >= 2000)) {
+        selectorHealth = checkSelectorHealth('ChatGPT', document, {
+          hasConversation: Boolean(conversationId),
+          hasAuthoritativeData: dataSource === 'authoritative',
+          hasMessages: effectiveMessages.length > 0,
+          awaitingData
+        });
+        this._lastSelectorHealth = selectorHealth;
+        this._lastSelectorHealthAt = nowMs;
+      }
+      contextState.diagnostics.selectorHealth = selectorHealth;
       const tRender = now();
-      this.showState(toWidgetState(contextState, { provider: 'ChatGPT', messages: effectiveMessages }));
+      this.showState(toWidgetState(contextState, { provider: 'ChatGPT', messages: effectiveMessages, selectorHealth }));
       this.perf.record('renderMs', now() - tRender);
       this.perf.record('passMs', now() - tPass);
       // Update latency: from the change on the page / stream chunk to the widget showing it

@@ -33,6 +33,10 @@ import { runBiggestItemAndCountdownTests } from './unit/biggest-item.test.js';
 import { runHistoryTests } from './unit/history.test.js';
 import { runPreSendTests } from './unit/pre-send.test.js';
 import { runCheckpointExportTests } from './unit/checkpoint-export.test.js';
+import { runContextMonitorModelTests } from './unit/context-monitor-model.test.js';
+import { runDiagnosticsExportTests } from './unit/diagnostics-export.test.js';
+import { runSelectorHealthTests } from './unit/selector-health.test.js';
+import { runHandoffSuggestionTests } from './unit/handoff-suggestion.test.js';
 import { runExportParserTests } from './unit/export-parser.test.js';
 import { runMarkdownExporterTests } from './unit/markdown-exporter.test.js';
 import { runPrintHtmlExporterTests } from './unit/print-html-exporter.test.js';
@@ -73,12 +77,16 @@ const SUITES = [
   runHistoryTests, // Usage history sampling & sparkline
   runPreSendTests, // Pre-send draft token estimate
   runCheckpointExportTests, // Checkpoint Markdown export
+  runDiagnosticsExportTests, // Diagnostics export (no chat content)
+  runSelectorHealthTests, // Selector health check (OK / DEGRADED / BROKEN)
+  runHandoffSuggestionTests, // Smart handoff suggestion at 80% usage
   runExportParserTests, // Chat Export types & message parsers (P1)
   runMarkdownExporterTests, // Chat Export toMarkdown exporter (P2)
   runPrintHtmlExporterTests, // Chat Export toPrintHtml exporter (P4)
   runTableExtractorTests, // Chat Export toTables extractor (P5)
   runExcelWriterTests, // Chat Export toExcel OpenXML writer (P5)
   runExportDialogTests, // Chat Export UI Dialog & Drawer wiring (P3)
+  runContextMonitorModelTests, // Context Monitor pure view-model
   runNavRailTests // Claude Message Navigation Rail
 ];
 
