@@ -158,6 +158,7 @@ const PANEL_MODULES = [
   'src/ui/shared/dom.js',
   'src/ui/shared/tokens.js',
   'src/ui/shared/styles.js',
+  'src/ui/sidepanel/context-panel-model.js',
   'src/ui/sidepanel/capsule-panel.js',
   'src/ui/sidepanel/context-view.js',
   'src/ui/sidepanel/settings-view.js',

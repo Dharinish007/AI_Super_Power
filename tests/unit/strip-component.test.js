@@ -387,21 +387,21 @@ export async function runStripComponentTests() {
       /\d+h\s+\d+m\s+\d+s/.test(sessionResetText) && /\b(AM|PM)\b/i.test(sessionResetText) && !/resets/i.test(sessionResetText)
     );
 
-    // Level 1 mini bar + Level 2 Context Monitor popover + Level 3 drawer
-    assert('Level 1 compact indicator updates mini usage bar width',
-      comp.ctxMiniFill && comp.ctxMiniFill.style.width === '20%');
+    // Level 1 removes redundant horizontal mini bar; Level 2 popover omits Details button
+    assert('Redundant horizontal context mini bar is removed',
+      !comp.ctxMiniBar && !comp.ctxMiniFill && !comp.ctxRingWrap.querySelector('.ctx-mini-bar'));
 
     comp.ctxRingWrap.dispatchEvent({ type: 'click', stopPropagation() {} });
     const popHtml = comp.ctxPopover.textContent;
-    assert('Level 2 popover opens on click with Context Monitor overview, remaining, and categories',
+    assert('Level 2 popover opens on click with overview, remaining, and categories, without Details button',
       !comp.ctxPopover.classList.contains('hide') &&
-      popHtml.includes('Context Monitor') &&
       popHtml.includes('20%') &&
       popHtml.includes('Remaining capacity') &&
       popHtml.includes('System') &&
       popHtml.includes('You') &&
       popHtml.includes('Claude') &&
-      !popHtml.includes('Hidden')
+      !popHtml.includes('Hidden') &&
+      !comp.ctxPopover.querySelector('.cm-action-btn')
     );
 
     const firstCatBtn = comp.ctxPopover.querySelector('.cm-cat-btn');
@@ -409,15 +409,18 @@ export async function runStripComponentTests() {
     assert('Category row expands on click and updates aria-expanded',
       firstCatBtn?.getAttribute('aria-expanded') === 'true');
 
-    const detailsBtn = comp.ctxPopover.querySelector('.cm-action-btn');
-    detailsBtn?.dispatchEvent({ type: 'click', stopPropagation() {} });
-    assert('Details button opens Level 3 drawer, hides popover, and shows empty history + separate quotas',
-      comp.drawerOpen === true &&
-      comp.ctxPopover.classList.contains('hide') &&
-      !comp.dHistoryEmpty.classList.contains('hide') &&
-      !comp.dQuotasRow.classList.contains('hide') &&
-      comp.dQuotasRow.textContent.includes('Session: 10%')
-    );
+    // Explicit Weekly loading / error states never render fake 0%
+    comp.render({
+      rows: [
+        { label: 'Session', state: 'ok', percent: 12, resetsAt: Date.now() + 3600000, source: 'measured' },
+        { label: 'Weekly', state: 'error', percent: undefined, note: 'Failed to load', source: 'api' }
+      ],
+      context: { used: 40000, limit: 200000, source: 'estimated' },
+      messages: [{ role: 'user', text: 'hi' }],
+      provider: 'Claude'
+    });
+    assert('Claude error Weekly row shows error/unavailable state and never 0%',
+      comp.weeklyWrap && comp.weeklyWrap.textContent.includes('Unavailable') && !comp.weeklyWrap.textContent.includes('0%'));
 
   } finally {
     globalThis.document = origDoc;

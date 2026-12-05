@@ -57,12 +57,14 @@ function loadInterceptor(respond) {
 export function loadServiceWorker(activeTabId) {
   const store = {};
   const badges = {};
+  const titles = {};
   const on = {};
   let sidePanelBehaviorSet = false;
   const chrome = {
     action: {
       setBadgeText: async ({ tabId, text }) => { badges[tabId] = text; },
       setBadgeBackgroundColor: async () => {},
+      setTitle: async ({ tabId, title }) => { titles[tabId] = title; },
       onClicked: { addListener(fn) { on.clicked = fn; } }
     },
     sidePanel: {
@@ -94,7 +96,7 @@ export function loadServiceWorker(activeTabId) {
   };
   vm.runInNewContext(serviceWorkerCode, { chrome, console });
   const send = (msg, tabId) => new Promise(resolve => on.message(msg, { tab: tabId ? { id: tabId } : undefined }, resolve));
-  return { store, badges, on, send, tabs: chrome.tabs, sidePanelBehaviorSet };
+  return { store, badges, titles, on, send, tabs: chrome.tabs, sidePanelBehaviorSet };
 }
 
 export async function runReliabilityTests() {
@@ -330,6 +332,12 @@ export async function runReliabilityTests() {
       sw.on.updated(2, { status: 'loading' });
       await settle();
       assert('Refresh / leaving ChatGPT clears the badge', sw.badges[2] === '' && sw.badges[1] === '10%');
+
+      await sw.send({ type: 'CONTEXT_UPDATED', payload: { percentage: 64, awaitingData: false, estimated: true, evidenceType: 'ESTIMATED' } }, 1);
+      await sw.send({ type: 'CONTEXT_UPDATED', payload: { percentage: 64, awaitingData: false, estimated: false, evidenceType: 'EXACT' } }, 2);
+      assert('Toolbar badge shows "~" and "est." cue for ESTIMATED and omits both for EXACT',
+        sw.badges[1] === '~64%' && sw.titles[1]?.includes('~64%') && sw.titles[1]?.includes('est.') &&
+        sw.badges[2] === '64%' && !sw.titles[2]?.includes('~') && !sw.titles[2]?.includes('est.'));
     }
   } finally {
     globalThis.window = prevWindow;

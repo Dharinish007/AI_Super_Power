@@ -19,17 +19,29 @@ const BADGE_COLORS = {
  * @param {number|undefined} tabId
  * @param {number|null|undefined} percent Utilization; blank badge when null / undefined
  */
-async function updateActionBadge(tabId, percent) {
+async function updateActionBadge(tabId, percent, estimated = false) {
   if (!chrome.action) return;
 
   try {
     if (percent === null || percent === undefined) {
       await chrome.action.setBadgeText({ tabId, text: '' });
+      if (typeof chrome.action.setTitle === 'function') {
+        await chrome.action.setTitle({ tabId, title: 'AI Context Monitor: open the side panel' });
+      }
       return;
     }
 
-    const badgeText = `${Math.round(percent)}%`;
+    const rounded = Math.round(percent);
+    const badgeText = estimated ? `~${rounded}%` : `${rounded}%`;
     await chrome.action.setBadgeText({ tabId, text: badgeText });
+    if (typeof chrome.action.setTitle === 'function') {
+      await chrome.action.setTitle({
+        tabId,
+        title: estimated
+          ? `AI Context Monitor: ~${rounded}% est. used`
+          : `AI Context Monitor: ${rounded}% used`
+      });
+    }
 
     let color = BADGE_COLORS.NORMAL;
     if (percent >= 85) {
@@ -81,8 +93,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== 'CONTEXT_UPDATED') return false;
 
   // Blank while the conversation is still loading, never "0%"
-  const { percentage, awaitingData } = message.payload || {};
-  updateActionBadge(sender.tab?.id, awaitingData ? null : percentage).then(() => sendResponse({ success: true }));
+  const { percentage, awaitingData, estimated, evidenceType } = message.payload || {};
+  const isEstimated = estimated === true || evidenceType === 'ESTIMATED';
+  updateActionBadge(sender.tab?.id, awaitingData ? null : percentage, isEstimated).then(() => sendResponse({ success: true }));
   return true; // Keep channel open for async response
 });
 

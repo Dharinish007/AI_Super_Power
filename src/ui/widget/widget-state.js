@@ -8,6 +8,7 @@
 
 import { CONTEXT_FIELDS } from '../../core/settings.js';
 import { fmtK, limitText } from '../shared/dom.js';
+import { resolveExportMeta } from '../../engine/export/types.js';
 
 /**
  * "gpt-5-6" -> "GPT-5.6", "gpt-5-5-thinking" -> "GPT-5.5 Thinking", "gpt-4o-mini" -> "GPT-4o Mini".
@@ -107,13 +108,36 @@ export function biggestMessages(messages, n = 5) {
  * The chat as a file body.
  * @param {Array<{ role: string, text: string }>} messages
  * @param {'md'|'txt'|'json'} format
- * @param {{ provider?: string, title?: string }} [meta]
+ * @param {{ provider?: string, title?: string, model?: string, source?: string, isPartial?: boolean, evidenceType?: string }} [meta]
  */
-export function formatChatExport(messages, format, { provider = 'AI', title = 'Chat export' } = {}) {
+export function formatChatExport(messages, format, meta = {}) {
+  const title = meta.title || 'Chat export';
+  const resolved = resolveExportMeta({ provider: meta.provider || 'AI', ...meta });
+  const provider = resolved.provider;
   const who = (m) => (m.role === 'user' ? 'You' : provider);
-  if (format === 'json') return JSON.stringify({ provider, messages: messages.map(m => ({ role: m.role, text: m.text })) }, null, 2);
-  if (format === 'txt') return messages.map(m => who(m) + ': ' + m.text).join('\n\n');
-  if (format === 'md') return '# ' + title + '\n\n' + messages.map(m => '**' + who(m) + '**\n\n' + m.text).join('\n\n---\n\n') + '\n';
+  if (format === 'json') {
+    return JSON.stringify({
+      provider,
+      model: resolved.model,
+      source: resolved.sourceLabel,
+      evidenceType: resolved.evidenceType,
+      messages: messages.map(m => ({ role: m.role, text: m.text }))
+    }, null, 2);
+  }
+  if (format === 'txt') {
+    const body = messages.map(m => `${who(m)}: ${m.text}`).join('\n\n');
+    return `${body}\n\n---\nProvider: ${provider} | Model: ${resolved.model} | Source: ${resolved.sourceLabel} | Evidence: ${resolved.evidenceType}\n`;
+  }
+  if (format === 'md') {
+    const header = [
+      `# ${title}`,
+      `- **Provider:** ${provider}`,
+      `- **Model:** ${resolved.model}`,
+      `- **Source:** ${resolved.sourceLabel}`,
+      `- **Evidence:** ${resolved.evidenceType}`
+    ].join('\n');
+    return `${header}\n\n---\n\n${messages.map(m => `**${who(m)}**\n\n${m.text}`).join('\n\n---\n\n')}\n`;
+  }
   throw new Error(`Unknown export format: ${format}`);
 }
 
@@ -130,7 +154,7 @@ export function formatChatExport(messages, format, { provider = 'AI', title = 'C
  */
 export function toWidgetState(s, opts = {}) {
   const provider = opts.provider || 'AI';
-  // No state yet, or a saved conversation whose turns are still loading: never render "0 tokens"
+    // No state yet, or a saved conversation whose turns are still loading: never render "0 tokens"
   if (!s || s.observables?.awaitingData) {
     return {
       provider, conversationId: s?.observables?.conversationId || null, model: 'Detecting…', modelFamily: null, plan: null,
@@ -147,7 +171,10 @@ export function toWidgetState(s, opts = {}) {
         confidence: 'estimate'
       },
       limitStatus: 'UNKNOWN', confidence: 0, confidenceLevel: 'LOW',
-      evidence: [], breakdown: [], stats: { user: 0, assistant: 0, hidden: 0 }, hiddenItems: [], limits: [], source: '', turns: 0, warning: null, diagnostics: s?.diagnostics || null, ready: false
+      evidence: [], breakdown: [], stats: { user: 0, assistant: 0, hidden: 0 }, hiddenItems: [], limits: [],
+      limitsStatus: opts.limitsStatus || 'loading', limitsError: opts.limitsError || null,
+      siteDark: typeof opts.siteDark === 'boolean' ? opts.siteDark : null,
+      source: '', turns: 0, warning: null, diagnostics: s?.diagnostics || null, ready: false
     };
   }
 
@@ -177,6 +204,8 @@ export function toWidgetState(s, opts = {}) {
 
   // How the conversation count was learned. An approximate tokenizer (Claude, Gemini) caps it at ESTIMATED.
   const convoClass = s.accuracy?.conversation && (s.tokenizerExact === false && s.accuracy.conversation === 'EXACT' ? 'ESTIMATED' : s.accuracy.conversation);
+  const rawTotalEvidence = s.evidence?.tokens?.total?.evidenceType || s.accuracy?.total || convoClass || 'ESTIMATED';
+  const usageEvidenceType = (s.tokenizerExact === false && rawTotalEvidence === 'EXACT') ? 'ESTIMATED' : rawTotalEvidence;
   const convoTag = convoClass ? {
     tag: convoClass,
     why: convoClass === 'EXACT' ? 'Counted locally with the model\'s own tokenizer over the full conversation the site returned.'
@@ -200,6 +229,7 @@ export function toWidgetState(s, opts = {}) {
     percentage: isBroken ? null : percentage,
     limitStatus: (!isBroken && contextLimit) ? (s.model?.limitStatus === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED') : 'UNKNOWN',
     limitEvidenceType: (!isBroken && contextLimit) ? (s.limit?.evidenceType || (s.model?.limitStatus === 'VERIFIED' ? 'OBSERVED' : 'ESTIMATED')) : 'UNKNOWN',
+    usageEvidenceType,
     selectorHealth,
     confidence,
     confidenceLevel: s.confidence?.level || 'LOW',
@@ -272,6 +302,9 @@ export function toWidgetState(s, opts = {}) {
         resetIn: formatResetIn(l.resetsAt)
       };
     }),
+    limitsStatus: opts.limitsStatus || (Array.isArray(s.limits) && s.limits.some(l => typeof l.percent === 'number' || l.note) ? 'ready' : 'unavailable'),
+    limitsError: opts.limitsError || null,
+    siteDark: typeof opts.siteDark === 'boolean' ? opts.siteDark : null,
     source: authoritative ? 'Full conversation (API)' : dataSource === 'dom_fallback' ? 'Page text (API unavailable)'
       : dataSource === 'dom_unsaved' ? 'Page text (not saved yet)' : 'Page text',
     turns: s.observables?.messagesCount ?? 0,

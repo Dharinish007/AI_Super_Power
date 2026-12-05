@@ -15,6 +15,7 @@ import { toMarkdown } from '../../engine/export/markdown-exporter.js';
 import { toPrintHtml } from '../../engine/export/print-html-exporter.js';
 import { toExcel } from '../../engine/export/excel-writer.js';
 import { toTables } from '../../engine/export/table-extractor.js';
+import { resolveExportMeta } from '../../engine/export/types.js';
 
 /**
  * Triggers browser download of a content payload.
@@ -131,11 +132,22 @@ export class ExportDialog {
     const badgesBox = document.createElement('div');
     badgesBox.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;';
     const msgCount = (this.data.messages || []).length;
-    badgesBox.innerHTML = `
-      <span style="background:#e2e8f0;padding:2px 8px;border-radius:4px;color:#334155;">${msgCount} messages</span>
-      <span style="background:#e2e8f0;padding:2px 8px;border-radius:4px;color:#334155;">${this.data.provider || 'AI'} · ${this.data.model || 'Unknown'}</span>
-      <span style="background:${this.data.source === 'dom' ? '#fef3c7' : '#e0f2fe'};color:${this.data.source === 'dom' ? '#92400e' : '#0369a1'};padding:2px 8px;border-radius:4px;font-weight:500;">${this.data.source === 'dom' ? 'Page Text (DOM Fallback)' : 'Authoritative API'}</span>
-    `;
+    const meta = resolveExportMeta(this.data);
+    const makeBadge = (text, bg = '#e2e8f0', color = '#334155', weight = '') => {
+      const span = document.createElement('span');
+      span.style.cssText = `background:${bg};padding:2px 8px;border-radius:4px;color:${color};${weight ? `font-weight:${weight};` : ''}`;
+      span.textContent = text;
+      return span;
+    };
+    badgesBox.appendChild(makeBadge(`${msgCount} messages`));
+    badgesBox.appendChild(makeBadge(`${meta.provider} · ${meta.model}`));
+    badgesBox.appendChild(makeBadge(
+      meta.sourceLabel,
+      meta.sourceType === 'dom' ? '#fef3c7' : '#e0f2fe',
+      meta.sourceType === 'dom' ? '#92400e' : '#0369a1',
+      '500'
+    ));
+    badgesBox.appendChild(makeBadge(meta.evidenceType, '#e2e8f0', '#334155', '500'));
     summary.appendChild(badgesBox);
 
     // Unsupported count warning if any

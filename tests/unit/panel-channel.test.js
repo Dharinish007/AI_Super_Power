@@ -33,8 +33,9 @@ export async function runPanelChannelTests() {
   const page = { provider: 'Claude', fill: async (t) => t === 'ok', countTokens: async (ts) => ts.map(t => t.length),
     watchCapsule: async (cb) => { page.cb = cb; return () => { page.stopped = true; }; } };
   let refreshed = 0;
+  let scrolledTarget = null;
   const server = servePanel({ runtime, page, getState: () => ({ ready: true, usedTokens: 5 }),
-    actions: { refresh: () => { refreshed++; }, diagnostics: () => ({ v: 1 }) } });
+    actions: { refresh: () => { refreshed++; }, diagnostics: () => ({ v: 1 }), scrollToMessage: (t) => { scrolledTarget = t; return true; } } });
 
   // Panel side
   const [tabEnd, panelEnd] = portPair();
@@ -54,6 +55,9 @@ export async function runPanelChannelTests() {
   assert('Actions', (await client.call('diagnostics')).v === 1);
   await client.call('refresh');
   assert('Refresh runs', refreshed === 1);
+  assert('scrollToMessage RPC forwards stable message target',
+    (await client.call('scrollToMessage', [{ id: 'msg-uuid-2', turn: 2 }])) === true &&
+    scrolledTarget?.id === 'msg-uuid-2' && scrolledTarget?.turn === 2);
   let bad = null; try { await client.call('evil'); } catch (e) { bad = e.message; }
   assert('Unknown call rejected', bad === 'Unknown call: evil');
 

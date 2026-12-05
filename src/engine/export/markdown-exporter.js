@@ -10,6 +10,8 @@
  * - 100% pure, headless, and DOM-free.
  */
 
+import { resolveExportMeta } from './types.js';
+
 /**
  * Escapes table cell contents for Markdown compatibility.
  * Replaces newlines with <br> and escapes pipe characters.
@@ -161,19 +163,18 @@ export function toMarkdown(data, options = {}) {
   // 1. Conversation Header
   if (includeHeader) {
     const title = data?.title || 'Conversation Export';
-    const provider = data?.provider || 'Claude';
-    const model = data?.model || 'Unknown';
+    const meta = resolveExportMeta(data);
     const dateStr = data?.exportedAt
       ? new Date(data.exportedAt).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
       : new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
-    const sourceLabel = data?.source === 'dom' ? 'Page DOM (Fallback)' : 'Authoritative API';
 
     parts.push(`# Chat Export: ${title}`);
-    parts.push(`- **Provider:** ${provider}`);
-    parts.push(`- **Model:** ${model}`);
+    parts.push(`- **Provider:** ${meta.provider}`);
+    parts.push(`- **Model:** ${meta.model}`);
     parts.push(`- **Exported:** ${dateStr}`);
     parts.push(`- **Messages:** ${messages.length}`);
-    parts.push(`- **Source:** ${sourceLabel}`);
+    parts.push(`- **Source:** ${meta.sourceLabel}`);
+    parts.push(`- **Evidence:** ${meta.evidenceType}`);
     parts.push('\n---\n');
   }
 

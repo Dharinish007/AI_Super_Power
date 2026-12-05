@@ -295,12 +295,8 @@ export const ClaudeProvider = {
   async fetchUsage(fetchJson) {
     const org = await this._orgId(fetchJson);
     if (!org) return [];
-    try {
-      const usage = await fetchJson(`/api/organizations/${org}/usage`);
-      return this.parseUsage(usage);
-    } catch (_) {
-      return [];
-    }
+    const usage = await fetchJson(`/api/organizations/${org}/usage`);
+    return this.parseUsage(usage);
   },
 
   /**
@@ -450,9 +446,10 @@ export const ClaudeProvider = {
       for (const l of usage.limits) {
         if (!l || typeof l !== 'object') continue;
         const model = l.scope?.model?.display_name;
-        if (l.kind === 'session' || l.kind === '5h' || l.kind === 'five_hour') add('5h', '5h', l.percent, l.resets_at);
-        else if (l.kind === 'weekly_all' || l.kind === '7d' || l.kind === 'seven_day') add('weekly', 'Weekly', l.percent, l.resets_at);
-        else if (l.kind === 'weekly_scoped' && model) add(`weekly:${model}`, `Weekly · ${model}`, l.percent, l.resets_at);
+        const val = l.percent ?? l.utilization;
+        if (l.kind === 'session' || l.kind === '5h' || l.kind === 'five_hour') add('5h', '5h', val, l.resets_at);
+        else if (l.kind === 'weekly_all' || l.kind === '7d' || l.kind === 'seven_day') add('weekly', 'Weekly', val, l.resets_at);
+        else if (l.kind === 'weekly_scoped' && model) add(`weekly:${model}`, `Weekly · ${model}`, val, l.resets_at);
       }
     }
 

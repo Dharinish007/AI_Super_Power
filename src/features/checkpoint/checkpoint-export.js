@@ -8,12 +8,18 @@
  * - Includes a "carry-over" summary header.
  */
 
+import { resolveExportMeta } from '../../engine/export/types.js';
+
 /**
  * Builds checkpoint Markdown text.
  * @param {Array<{ role: string, text: string, turn?: number, tokens?: number }>} messages
  * @param {{
  *   title?: string,
+ *   provider?: string,
  *   model?: string,
+ *   source?: string,
+ *   isPartial?: boolean,
+ *   evidenceType?: string,
  *   usedTokens?: number|null,
  *   contextLimit?: number|null,
  *   percentage?: number|null,
@@ -33,6 +39,12 @@ export function buildCheckpointMarkdown(messages = [], options = {}) {
     timestamp = Date.now()
   } = options;
 
+  const meta = resolveExportMeta({
+    ...options,
+    model,
+    defaultEvidenceType: 'ESTIMATED'
+  });
+
   // Filter ONLY user's own messages
   const userMessages = (messages || []).filter(m => m && m.role === 'user' && typeof m.text === 'string' && m.text.trim().length > 0);
 
@@ -41,8 +53,10 @@ export function buildCheckpointMarkdown(messages = [], options = {}) {
   const selected = userMessages.slice(sliceStart);
 
   const dateStr = new Date(timestamp).toLocaleString();
-  const pctStr = percentage !== null && percentage !== undefined ? `${Math.round(percentage)}%` : 'Unknown %';
-  const usedStr = usedTokens ? `${Math.round(usedTokens).toLocaleString()} tokens` : 'Unknown';
+  const prefix = meta.usageEstimated ? '~' : '';
+  const suffix = meta.usageEstimated ? ' est.' : '';
+  const pctStr = percentage !== null && percentage !== undefined ? `${prefix}${Math.round(percentage)}%${suffix}` : 'Unknown %';
+  const usedStr = usedTokens ? `${prefix}${Math.round(usedTokens).toLocaleString()} tokens${suffix}` : 'Unknown';
   const limitStr = contextLimit ? `${Math.round(contextLimit).toLocaleString()} tokens` : 'Unknown limit';
 
   let md = `# Checkpoint Export: ${title}\n`;
@@ -50,7 +64,10 @@ export function buildCheckpointMarkdown(messages = [], options = {}) {
 
   // Carry-over section
   md += `## Carry-over Summary\n`;
-  md += `- **Model**: ${model}\n`;
+  md += `- **Provider**: ${meta.provider}\n`;
+  md += `- **Model**: ${meta.model}\n`;
+  md += `- **Source**: ${meta.sourceLabel}\n`;
+  md += `- **Evidence**: ${meta.evidenceType}\n`;
   md += `- **Context Utilization**: ${usedStr} / ${limitStr} (${pctStr})\n`;
   md += `- **Exported Messages**: ${selected.length} user message(s) (last ${Math.min(range, selected.length)})\n\n`;
   md += `---\n\n`;

@@ -71,12 +71,12 @@ export function runWidgetStateTests() {
   assert('View state carries the biggest messages with a preview', vmBig.biggest[0].preview === 'long answer' && vmBig.biggest[0].role === 'assistant');
 
   const chat = [{ role: 'user', text: 'Hi' }, { role: 'assistant', text: 'Hello!\n\n```js\nx\n```' }];
-  const md = formatChatExport(chat, 'md', { provider: 'ChatGPT', title: 'My chat' });
-  assert('export md: title, roles, text kept', md.startsWith('# My chat') && md.includes('**You**') && md.includes('**ChatGPT**') && md.includes('```js'));
-  const txt = formatChatExport(chat, 'txt', { provider: 'ChatGPT' });
-  assert('export txt: role-prefixed turns', txt.startsWith('You: Hi') && txt.includes('ChatGPT: Hello!'));
-  const js = JSON.parse(formatChatExport(chat, 'json', { provider: 'ChatGPT' }));
-  assert('export json: provider and ordered messages', js.provider === 'ChatGPT' && js.messages.length === 2 && js.messages[1].role === 'assistant');
+  const md = formatChatExport(chat, 'md', { provider: 'ChatGPT', title: 'My chat', model: 'GPT-5', source: 'Full conversation (API)', evidenceType: 'ESTIMATED' });
+  assert('export md: title, roles, text and evidence metadata kept', md.startsWith('# My chat') && md.includes('**You**') && md.includes('**ChatGPT**') && md.includes('```js') && md.includes('- **Source:** Authoritative API') && md.includes('- **Evidence:** ESTIMATED'));
+  const txt = formatChatExport(chat, 'txt', { provider: 'ChatGPT', model: 'GPT-5', source: 'dom_fallback', evidenceType: 'ESTIMATED' });
+  assert('export txt: role-prefixed turns and evidence metadata', txt.startsWith('You: Hi') && txt.includes('ChatGPT: Hello!') && txt.includes('Source: Page Text (DOM Fallback)') && txt.includes('Evidence: ESTIMATED'));
+  const js = JSON.parse(formatChatExport(chat, 'json', { provider: 'ChatGPT', model: 'GPT-5', source: 'api', evidenceType: 'EXACT' }));
+  assert('export json: provider, metadata and ordered messages', js.provider === 'ChatGPT' && js.source === 'Authoritative API' && js.evidenceType === 'EXACT' && js.messages.length === 2 && js.messages[1].role === 'assistant');
   assert('export: unknown format is refused', (() => { try { formatChatExport(chat, 'pdf'); return false; } catch (_) { return true; } })());
 
   // Set 4: growth, attachments, sidebar badges

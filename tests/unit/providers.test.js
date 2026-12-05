@@ -208,6 +208,40 @@ export async function runProvidersTests() {
       assert('fetchUsage: parses 5h and 7d from /api/organizations/{org}/usage',
         fetchedLimits.length === 2 && fetchedLimits[0].percent === 65 && fetchedLimits[1].percent === 7);
 
+      const utilShape = ClaudeProvider.parseUsage({
+        limits: [
+          { kind: 'session', utilization: 0.28, resets_at: '2026-09-28T15:57:00Z' },
+          { kind: 'weekly_all', utilization: 0.42, resets_at: '2026-10-02T12:00:00Z' }
+        ]
+      });
+      assert('Usage (limits[] with utilization field): parses 5h:28 and weekly:42',
+        utilShape.length === 2 && utilShape[0].percent === 28 && utilShape[1].key === 'weekly' && utilShape[1].percent === 42);
+
+      // Stream 5h-only update must preserve server Weekly limit
+      const future = Date.now() + 3600000;
+      coord._accountLimits = [
+        { id: '5h', key: '5h', label: '5h', used: 10, total: 100, percent: 10, resetsAt: future, source: 'api' },
+        { id: 'weekly', key: 'weekly', label: 'Weekly', used: 42, total: 100, percent: 42, resetsAt: future + 86400000, source: 'api' }
+      ];
+      coord._accountLimitsAt = Date.now() - 5000;
+      coord._streamLimits = {
+        limits: [{ id: '5h', key: '5h', label: '5h', used: 15, total: 100, percent: 15, resetsAt: future, source: 'stream' }],
+        at: Date.now()
+      };
+      const mergedLimits = coord._currentLimits([], 'Pro', [], null);
+      const merged5h = mergedLimits.find(l => l.id === '5h');
+      const mergedWeekly = mergedLimits.find(l => l.id === 'weekly');
+      assert('Merged limits keep newer stream 5h (15%) while preserving API Weekly (42%)',
+        merged5h?.percent === 15 && mergedWeekly?.percent === 42);
+
+      coord._fetchJson = async () => { throw new Error('HTTP error 500'); };
+      coord._accountLimits = null;
+      coord._accountLimitsAt = 0;
+      coord.provider = { ...ClaudeProvider, fetchUsage: async (fj) => { await fj('/fail'); } };
+      await coord._fetchAccountLimits(true);
+      assert('Failed fetchUsage records limitsState === error without fake 0%',
+        coord._accountLimitsState === 'error' && Boolean(coord._accountLimitsError));
+
       // Storage key scoping by organization
       assert('Limit keys: un-scoped when org is null', coord._limitKey() === 'limits:Claude' && coord._limitKey('account') === 'limits:Claude:account');
       const scopedCoord = new ProviderCoordinator({ ...ClaudeProvider, getOrgId: () => 'user-org-uuid' });

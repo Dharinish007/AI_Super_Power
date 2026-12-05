@@ -241,11 +241,8 @@ export class StripComponent {
     this.ringCenterWrap = h('div', 'ctx-ring-center-wrap hide', this.ctxRingWrap);
     this.ringCenterText = h('span', 'ctx-ring-center-text', this.ringCenterWrap, '—');
 
-    // Percentage directly beside the circle + Level 1 mini usage bar
+    // Percentage directly beside the circle
     this.ctxVal = h('span', 'ctx-pct', this.ctxRingWrap, '—');
-    this.ctxMiniBar = h('span', 'ctx-mini-bar', this.ctxRingWrap);
-    this.ctxMiniBar.setAttribute('aria-hidden', 'true');
-    this.ctxMiniFill = h('span', 'ctx-mini-fill', this.ctxMiniBar);
 
     // Three-dot menu (⋯) at far right with dynamic upward/downward placement
     this.menuWrap = h('div', 'ext-menu-wrap', this.stripRight);
@@ -464,17 +461,6 @@ export class StripComponent {
     badge.title = 'Current context window threshold state';
 
     const actions = h('div', 'cm-head-actions', head);
-    const detailBtn = h('button', 'cm-action-btn', actions, 'Details');
-    detailBtn.type = 'button';
-    detailBtn.title = 'Open detailed context dashboard';
-    detailBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this._ctxPinned = false;
-      show(this.ctxPopover, false);
-      this.ringBtn.setAttribute('aria-expanded', 'false');
-      this._toggleDrawer(true);
-    });
-
     const closeBtn = h('button', 'cm-close-btn', actions, '✕');
     closeBtn.type = 'button';
     closeBtn.setAttribute('aria-label', 'Close Context Monitor');
@@ -664,6 +650,7 @@ export class StripComponent {
 
     const isChatGPT = data.provider === 'ChatGPT';
     const isClaude = data.provider === 'Claude';
+    this.root.classList.toggle('strip-claude', isClaude);
 
     // -------------------------------------------------------------------------
     // 1. Render Top Row: Session and Weekly limit bars (Claude & Gemini)
@@ -727,7 +714,8 @@ export class StripComponent {
               : (formatReset(r.resetsAt, Date.now(), { withSeconds: false }) || ''))
           : '';
         if (resetStr) {
-          const rReset = h('span', 'u-reset', uRow, `· ${resetStr}`);
+          const rReset = h('span', 'u-reset', uRow);
+          this._renderResetText(rReset, `· ${resetStr}`, isClaude);
           if (isSessionRow && data.features?.countdown !== false) {
             const rTs = typeof r.resetsAt === 'number' ? (r.resetsAt < 1e12 ? r.resetsAt * 1000 : r.resetsAt) : Date.parse(r.resetsAt);
             const curPrimaryTs = typeof primaryResetTs === 'number' ? (primaryResetTs < 1e12 ? primaryResetTs * 1000 : primaryResetTs) : (primaryResetTs ? Date.parse(primaryResetTs) : null);
@@ -751,12 +739,16 @@ export class StripComponent {
         setText(dRow, parts.join(' · '));
         hasUsageDetails = true;
       } else {
-        // Missing field -> show "Not available" on Claude or "N/A"
+        // Loading / error / unavailable -> never fabricate 0%
         const barTrack = h('div', 'u-bar-track', uRow);
         const barFill = h('div', 'u-bar-fill neutral', barTrack);
         barFill.style.width = '0%';
-        h('span', 'u-pct neutral', uRow, isClaude ? 'Not available' : 'N/A');
-        if (r.note && !(data.provider === 'Gemini' && r.note.toLowerCase().includes('heavy'))) {
+        const missingLabel = r.state === 'loading'
+          ? 'Loading...'
+          : (r.state === 'error' ? 'Unavailable' : (isClaude ? 'Unavailable' : 'N/A'));
+        const statusEl = h('span', `u-pct ${r.state === 'error' ? 'danger' : 'neutral'}`, uRow, missingLabel);
+        if (r.note && r.state === 'error') statusEl.title = r.note;
+        if (r.note && r.state !== 'error' && !(data.provider === 'Gemini' && r.note.toLowerCase().includes('heavy'))) {
           h('span', 'u-note', uRow, r.note);
         }
       }
@@ -901,14 +893,6 @@ export class StripComponent {
       }
     }
 
-    if (this.ctxMiniFill) {
-      const miniModel = buildContextMonitorModel({ ...data, context: { ...ctx, limit: this._ringLimit } });
-      const nextWidth = miniModel.percent !== null ? `${miniModel.percent}%` : '0%';
-      const nextCls = `ctx-mini-fill ${miniModel.percent !== null ? miniModel.warning.tone : 'neutral'}`;
-      if (this.ctxMiniFill.style.width !== nextWidth) this.ctxMiniFill.style.width = nextWidth;
-      if (this.ctxMiniFill.className !== nextCls) this.ctxMiniFill.className = nextCls;
-    }
-
     // If popover is currently open, refresh its content
     if (!this.ctxPopover.classList.contains('hide')) {
       this._renderCtxHoverPopover();
@@ -1038,7 +1022,10 @@ export class StripComponent {
     const msgs = this._data?.messages || [];
     const md = buildCheckpointMarkdown(msgs, {
       title: this._data?.title || (this._data?.model ? `${this._data.model} Chat` : 'Conversation Checkpoint'),
+      provider: this._data?.provider,
       model: this._data?.model,
+      source: this._data?.context?.source || this._data?.source,
+      evidenceType: this._data?.usageEvidenceType || (this._data?.context?.confidence === 'exact' ? 'EXACT' : 'ESTIMATED'),
       usedTokens: this._data?.context?.used,
       contextLimit: this._data?.context?.limit,
       percentage: this._data?.percentage,
@@ -1058,10 +1045,39 @@ export class StripComponent {
     }
   }
 
+  _renderResetText(el, resetStr, differentiate = false) {
+    if (!el) return;
+    if (!differentiate || typeof el.appendChild !== 'function') {
+      setText(el, resetStr);
+      return;
+    }
+    const str = String(resetStr || '');
+    if (el.dataset && el.dataset.raw === str) return;
+    if (el.dataset) el.dataset.raw = str;
+    el.textContent = '';
+    const tokenRe = /(\d+[dh]|\d+[ms]|\([^)]+\))/g;
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(str)) !== null) {
+      if (m.index > last) {
+        h('span', 'u-time-sep', el, str.slice(last, m.index));
+      }
+      const part = m[0];
+      const cls = /^\d+[dh]$/.test(part)
+        ? 'u-time-hr'
+        : (/^\d+[ms]$/.test(part) ? 'u-time-min' : 'u-time-clock');
+      h('span', cls, el, part);
+      last = tokenRe.lastIndex;
+    }
+    if (last < str.length) {
+      h('span', 'u-time-sep', el, str.slice(last));
+    }
+  }
+
   _onCountdownTick(text) {
     if (!text) return;
     if (this._activeResetEl) {
-      setText(this._activeResetEl, text);
+      this._renderResetText(this._activeResetEl, text, this._data?.provider === 'Claude');
     }
   }
 

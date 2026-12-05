@@ -145,6 +145,19 @@ export async function runMarkdownExporterTests() {
     const noHeaderMd = toMarkdown(sampleData, { includeHeader: false });
     assert('toMarkdown with includeHeader: false omits conversation title banner',
       !noHeaderMd.includes('# Chat Export:') && noHeaderMd.includes('### 👤 User'));
+
+    const estMd = toMarkdown({
+      title: 'Evidence Check',
+      provider: 'Gemini',
+      model: 'gemini-2.5-pro',
+      source: 'dom',
+      evidenceType: 'ESTIMATED',
+      messages: [sampleMsg]
+    });
+    assert('toMarkdown includes unified Source and Evidence labels',
+      estMd.includes('- **Provider:** Gemini') &&
+      estMd.includes('- **Source:** Page Text (DOM Fallback)') &&
+      estMd.includes('- **Evidence:** ESTIMATED'));
   }
 
   // =========================================================================

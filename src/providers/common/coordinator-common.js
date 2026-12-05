@@ -27,7 +27,14 @@ export function badgeSender(counters = {}, ms = 250) {
   };
   return (state) => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
-    pending = { percentage: state.utilization?.percentage ?? null, awaitingData: Boolean(state.observables?.awaitingData) };
+    const rawEv = state.evidence?.tokens?.total?.evidenceType || state.accuracy?.total || 'ESTIMATED';
+    const evidenceType = state.tokenizerExact === false && rawEv === 'EXACT' ? 'ESTIMATED' : rawEv;
+    pending = {
+      percentage: state.utilization?.percentage ?? null,
+      awaitingData: Boolean(state.observables?.awaitingData),
+      estimated: evidenceType === 'ESTIMATED',
+      evidenceType
+    };
     if (timer) counters.syncsCoalesced = (counters.syncsCoalesced || 0) + 1;
     else flush();
   };

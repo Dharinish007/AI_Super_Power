@@ -12,6 +12,8 @@
  * - Adds a "Notes" worksheet when unsupported items exist or when the chat contains no tables.
  */
 
+import { resolveExportMeta } from './types.js';
+
 // ===========================================================================
 // 1. XML Helpers & Sanitization
 // ===========================================================================
@@ -52,11 +54,12 @@ export function colToLetter(col) {
  * @returns {boolean}
  */
 export function isFormulaRisk(val) {
-  if (typeof val !== 'string') return false;
+  if (typeof val !== 'string' || val.length === 0) return false;
+  if (val[0] === '\t' || val[0] === '\r') return true;
   const trimmed = val.trim();
   if (trimmed.length === 0) return false;
   const first = trimmed[0];
-  return first === '=' || first === '+' || first === '-' || first === '@';
+  return first === '=' || first === '+' || first === '-' || first === '@' || first === '\t' || first === '\r';
 }
 
 // ===========================================================================
@@ -345,10 +348,13 @@ export function toExcel(data, extractedTables = null) {
 
   // 3. Add Notes sheet if no tables exist OR if unsupported items exist
   if (sheetsToGenerate.length === 0 || unsupportedItems.length > 0) {
+    const meta = resolveExportMeta(safeData);
     const noteRows = [
       ['Title', safeData.title || 'Untitled Conversation'],
-      ['Provider', safeData.provider || 'AI Assistant'],
-      ['Model', safeData.model || 'Unknown'],
+      ['Provider', meta.provider],
+      ['Model', meta.model],
+      ['Source', meta.sourceLabel],
+      ['Evidence', meta.evidenceType],
       ['Exported At', safeData.exportedAt ? new Date(safeData.exportedAt).toISOString() : new Date().toISOString()],
       ['Total Messages', messages.length],
       ['Total Tables', tables.length]

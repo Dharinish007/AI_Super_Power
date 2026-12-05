@@ -13,6 +13,7 @@
  */
 
 import { PRINT_STYLES } from '../../ui/shared/print-styles.js';
+import { resolveExportMeta } from './types.js';
 
 /**
  * Escapes HTML characters in untrusted strings.
@@ -143,9 +144,10 @@ export function toPrintHtml(data, options = {}) {
   const safeData = data || {};
   const messages = Array.isArray(safeData.messages) ? safeData.messages : [];
   const title = safeData.title || 'Conversation Export';
-  const provider = safeData.provider || 'AI Assistant';
-  const model = safeData.model || 'Unknown';
-  const source = safeData.source === 'dom' ? 'Page Text (DOM Fallback)' : 'Authoritative API';
+  const meta = resolveExportMeta(safeData);
+  const provider = meta.provider;
+  const model = meta.model;
+  const source = meta.sourceLabel;
   const includeHeader = options.includeHeader !== false;
   const styles = options.styles || PRINT_STYLES;
 
@@ -203,6 +205,10 @@ export function toPrintHtml(data, options = {}) {
         <div class="metadata-item">
           <span class="metadata-label">Source</span>
           <span class="metadata-value">${escapeHtml(source)}</span>
+        </div>
+        <div class="metadata-item">
+          <span class="metadata-label">Evidence</span>
+          <span class="metadata-value">${escapeHtml(meta.evidenceType)}</span>
         </div>
       </div>
     </section>`;

@@ -6,7 +6,7 @@
  */
 
 import { STYLES } from '../shared/styles.js';
-import { h, textButton, show, setText, download } from '../shared/dom.js';
+import { h, textButton, iconButton, ICONS, show, setText, download } from '../shared/dom.js';
 import { ContextView } from './context-view.js';
 import { CapsulePanel } from './capsule-panel.js';
 import { SettingsView } from './settings-view.js';
@@ -20,8 +20,7 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
   const TABS = [ // Adding a feature = one entry here (+ a Settings section)
     { id: 'context', label: 'Context' },
     { id: 'capsules', label: 'Capsules' },
-    { id: 'skills', label: 'Skills' },
-    { id: 'settings', label: '⚙', title: 'Settings' }
+    { id: 'skills', label: 'Skills' }
   ];
   const MESSAGES = {
     unsupported: 'Open ChatGPT, Claude or Gemini to see this chat\'s context.',
@@ -38,8 +37,10 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
   let link = null;
   let tabInfo = { id: null, url: null, loading: false };
   let vm = null;
+  let channelError = null;
   let settings = await readSettings(storage);
   let active = 'context';
+  let lastTab = 'context';
   const injectedTabs = new Set();
   let retryTimer = null;
 
@@ -58,7 +59,23 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
     ...Object.fromEntries([...PAGE_CALLS, 'watchCapsule'].map(n => [n, (...args) => (link ? link.page[n](...args) : Promise.reject(new Error('No chat in this tab')))]))
   };
 
-  const nav = h('div', 'tabs', root);
+  const header = h('header', 'sp-header', root);
+  const headLeft = h('div', 'sp-header-left', header);
+  h('span', 'sp-header-title', headLeft, 'AI Supervisor');
+  const modelChip = h('span', 'sp-model-chip hide', headLeft, '');
+  const planBadge = h('span', 'sp-plan-badge hide', headLeft, '');
+  const headActions = h('div', 'sp-header-actions', header);
+  const settingsBtn = iconButton(headActions, ICONS.gear, 'Settings');
+  settingsBtn.b.setAttribute('aria-pressed', 'false');
+  settingsBtn.b.addEventListener('click', () => {
+    select(active === 'settings' ? lastTab : 'settings');
+  });
+  const closeBtn = iconButton(headActions, 'M4 4l8 8M12 4l-8 8', 'Close panel');
+  closeBtn.b.addEventListener('click', () => {
+    try { window.close(); } catch (_) {}
+  });
+
+  const nav = h('div', 'tabs sp-tab-nav', root);
   nav.setAttribute('role', 'tablist');
   const tabBtns = Object.fromEntries(TABS.map(t => {
     const b = textButton(nav, t.label, () => select(t.id), 'tab');
@@ -68,7 +85,21 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
   }));
   const empty = h('div', 'empty', root);
   const ctxView = ContextView(root, { settings, storage, actions: {
-    refresh: () => link?.call('refresh'),
+    refresh: async () => {
+      channelError = null;
+      if (link) {
+        try {
+          return await link.call('refresh');
+        } catch (err) {
+          channelError = err?.message || 'Unable to reach this tab.';
+          render();
+          throw err;
+        }
+      }
+      const tab = await activeTab();
+      if (tab) follow(tab);
+      return null;
+    },
     copyDiagnostics: async () => {
       try {
         await navigator.clipboard.writeText(JSON.stringify((await link.call('diagnostics')) || { note: 'no state yet' }, null, 2));
@@ -80,10 +111,18 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
       let msgs;
       try { msgs = await page.transcript(); } catch (_) { return toast('Page not reachable'); }
       if (!msgs.length) return toast('Open a conversation first');
-      download(root, 'chat', format, formatChatExport(msgs, format, { provider: page.provider }), format === 'json' ? 'application/json' : 'text/plain');
+      download(root, 'chat', format, formatChatExport(msgs, format, {
+        provider: page.provider,
+        model: vm?.model,
+        source: vm?.source,
+        isPartial: vm?.isLowerBound,
+        evidenceType: vm?.usageEvidenceType
+      }), format === 'json' ? 'application/json' : 'text/plain');
       toast(`Exported ${msgs.length} messages shown on the page`, 2500);
     },
-    saveAsCapsule: () => { select('capsules'); caps.capture(); }
+    saveAsCapsule: () => { select('capsules'); caps.capture(); },
+    startHandoff: () => { select('capsules'); caps.handoff(); },
+    scrollToMessage: (target) => (link ? link.call('scrollToMessage', [target]).catch(() => false) : Promise.resolve(false))
   } });
   const caps = CapsulePanel(root, { kind: 'capsule', storage, page, toast, reveal: () => select('capsules') });
   const skills = CapsulePanel(root, { kind: 'skill', storage, page, toast, reveal: () => select('skills') });
@@ -121,22 +160,86 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
   root.addEventListener('pointerover', tipFor);
   root.addEventListener('focusin', tipFor);
 
-  function select(id) { active = id; render(); }
+  function select(id) {
+    if (id !== 'settings') lastTab = id;
+    active = id;
+    render();
+  }
+
+  function updateHeader() {
+    const ready = Boolean(vm) && vm.ready !== false;
+    const hasModelData = Boolean(
+      ready &&
+      vm.model &&
+      vm.model !== 'Detecting…' &&
+      (vm.model !== 'Model unknown' || vm.conversationId || (vm.turns || 0) > 0 || (vm.usedTokens || 0) > 0)
+    );
+    const modelStr = hasModelData ? [vm.model, vm.modelFamily].filter(Boolean).join(' · ') : '';
+    setText(modelChip, modelStr);
+    show(modelChip, Boolean(modelStr));
+
+    const hasPlan = Boolean(ready && vm.plan && vm.plan !== 'Unknown' && vm.plan !== 'unknown');
+    setText(planBadge, hasPlan ? vm.plan : '');
+    show(planBadge, hasPlan);
+  }
 
   function render() {
+    updateHeader();
     const status = panelStatus({ url: tabInfo.url, connected: Boolean(link) || tabInfo.loading || Boolean(retryTimer), ready: Boolean(vm) && vm.ready !== false });
-    // Context needs a live tab; Capsules / Skills lists work without one (Insert etc. toast when no tab answers)
-    const blocked = active === 'context' && status !== 'live';
-    show(empty, blocked);
-    setText(empty, MESSAGES[status] || '');
-    show(ctxView.el, !blocked && active === 'context');
-    show(ctxView.foot, !blocked && active === 'context');
+
+    if (active === 'context') {
+      if (status === 'unsupported') {
+        show(empty, true);
+        setText(empty, MESSAGES.unsupported);
+        show(ctxView.el, false);
+        show(ctxView.foot, false);
+      } else if (channelError) {
+        show(empty, false);
+        show(ctxView.el, true);
+        ctxView.setPanelState('error', channelError);
+        show(ctxView.foot, false);
+      } else if (status === 'reload') {
+        show(empty, true);
+        setText(empty, MESSAGES.reload);
+        show(ctxView.el, false);
+        show(ctxView.foot, false);
+      } else if (status === 'reading') {
+        show(empty, false);
+        show(ctxView.el, true);
+        ctxView.setPanelState('loading');
+        show(ctxView.foot, false);
+      } else if (vm?.selectorHealth?.status === 'BROKEN') {
+        show(empty, false);
+        show(ctxView.el, true);
+        ctxView.setPanelState('error', 'Unable to read this conversation. Refresh to retry.');
+        show(ctxView.foot, false);
+      } else if (!vm?.conversationId && !vm?.turns && !vm?.usedTokens) {
+        show(empty, false);
+        show(ctxView.el, true);
+        ctxView.setPanelState('empty', 'Start a chat to see usage.');
+        show(ctxView.foot, false);
+      } else {
+        show(empty, false);
+        show(ctxView.el, true);
+        ctxView.setPanelState('live');
+        show(ctxView.foot, true);
+      }
+    } else {
+      show(empty, false);
+      show(ctxView.el, false);
+      show(ctxView.foot, false);
+    }
+
     show(caps.view, active === 'capsules');
     show(skills.view, active === 'skills');
     show(settingsView.el, active === 'settings');
     for (const [id, b] of Object.entries(tabBtns)) b.setAttribute('aria-selected', String(id === active));
+    const isSettings = active === 'settings';
+    settingsBtn.b.setAttribute('aria-pressed', String(isSettings));
+    settingsBtn.b.classList.toggle('active', isSettings);
     const theme = settings.display.theme;
-    root.classList.toggle('light', theme === 'light' || (theme === 'auto' && !matchMedia('(prefers-color-scheme: dark)').matches));
+    const isLight = theme === 'light' || (theme === 'auto' && (typeof vm?.siteDark === 'boolean' ? !vm.siteDark : !matchMedia('(prefers-color-scheme: dark)').matches));
+    root.classList.toggle('light', isLight);
   }
 
   // A Capsule wait belongs to the tab it started in: end it when that tab's link goes
@@ -148,7 +251,10 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
 
   function setState(s) {
     vm = s;
-    if (s) ctxView.update(s);
+    if (s) {
+      channelError = null;
+      ctxView.update(s);
+    }
     caps.setView(s);
     skills.setView(s);
     render();
@@ -174,6 +280,8 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
   function follow(tab, retryCount = 0) {
     if (!tab) return;
     clearTimeout(retryTimer);
+    retryTimer = null;
+    channelError = null;
     const same = tab.id === tabInfo.id;
     tabInfo = { id: tab.id, url: tab.url, loading: tab.status === 'loading' };
     // Same tab, still linked: the content script follows its own in-page navigation (a full navigation drops the port)
@@ -208,10 +316,16 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
               }
               return;
             }
+            if (!receivedState && retryCount >= 3) {
+              channelError = 'Unable to connect to this tab. Retry to reconnect.';
+            }
             setState(null);
           } });
         link = l;
-      } catch (_) { link = null; }
+      } catch (err) {
+        link = null;
+        channelError = err?.message || 'Unable to connect to this tab.';
+      }
     }
     setState(vm);
   }
@@ -235,6 +349,7 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
     if (ch[SKILLS_KEY]) skills.refresh();
   });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+  window.addEventListener('unload', () => ctxView.destroy());
 
   settingsView.update(settings);
   caps.refresh();

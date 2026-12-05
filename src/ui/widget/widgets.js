@@ -331,7 +331,9 @@ export class Widgets {
           title: (typeof document !== 'undefined' ? document.title : '') || `${this.adapter.provider || 'AI'} Conversation`,
           provider: this.adapter.provider || 'AI',
           model: this.vm?.model || 'Unknown',
-          source: this.vm?.source === 'authoritative' || this.vm?.source === 'api' ? 'api' : 'dom',
+          source: this.vm?.source === 'Full conversation (API)' || this.vm?.source === 'authoritative' || this.vm?.source === 'api' ? 'api' : 'dom',
+          isPartial: Boolean(this.vm?.isLowerBound),
+          evidenceType: this.vm?.usageEvidenceType || 'OBSERVED',
           exportedAt: Date.now(),
           messages: rawMsgs.map((m, i) => ({
             id: m.id || `msg-${i}`,
@@ -340,6 +342,9 @@ export class Widgets {
             blocks: m.text ? [{ type: 'paragraph', text: String(m.text) }] : []
           }))
         };
+      }
+      if (exportData && !exportData.evidenceType) {
+        exportData.evidenceType = this.vm?.usageEvidenceType || 'OBSERVED';
       }
       const dialog = new ExportDialog({
         data: exportData,
@@ -518,6 +523,13 @@ export class Widgets {
     if (now - (this._lastThemeSyncAt || 0) >= 2000) {
       this._lastThemeSyncAt = now;
       this._syncComposerTheme(anchor, input);
+    }
+
+    if (this.adapter.provider === 'Claude' && this.glance?.host?.style) {
+      this.glance.host.style.marginBottom = '0';
+      this.glance.host.style.position = 'sticky';
+      this.glance.host.style.bottom = '0';
+      this.glance.host.style.zIndex = '25';
     }
 
     if (this.settings?.features?.preSendEstimate && input) {
@@ -768,6 +780,8 @@ export class Widgets {
   _paintBadges() {
     const links = document.querySelectorAll('a[href*="/c/"], a[href*="/chat/"], a[href*="/app/"]');
     const inChat = [this.adapter.replySelector, this.adapter.userSelector].filter(Boolean).join(',');
+    const isClaude = this.adapter.provider === 'Claude';
+    const isDark = isClaude ? this._isDarkMode() : true;
     for (const a of links) {
       let badge = a.querySelector(':scope > [data-ctx-badge]');
       const id = this.settings.display.badges && !(inChat && a.closest(inChat)) ? chatIdFromHref(a.getAttribute('href')) : null;
@@ -776,38 +790,66 @@ export class Widgets {
       if (!badge) {
         badge = document.createElement('span');
         badge.setAttribute('data-ctx-badge', '');
-        badge.style.cssText = 'flex:none;margin-left:auto;padding:1px 6px;border-radius:4px;font:600 10.5px/15px system-ui,sans-serif;white-space:nowrap;flex-shrink:0;';
-        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-          const disp = window.getComputedStyle(a)?.display;
-          if (disp !== 'flex' && disp !== 'inline-flex') {
-            a.style.display = 'flex';
-            a.style.alignItems = 'center';
-            a.style.gap = '6px';
+        badge.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;flex:none;margin-left:auto;padding:1px 6px;border-radius:5px;font:600 10.5px/14px system-ui,sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0;position:static;box-sizing:border-box;';
+        if (isClaude) {
+          a.style.display = 'flex';
+          a.style.flexDirection = 'row';
+          a.style.alignItems = 'center';
+          a.style.justifyContent = 'space-between';
+          a.style.gap = '6px';
+          const kids = a.children ? Array.from(a.children) : (a.childNodes || []);
+          for (const child of kids) {
+            if (child && child !== badge && child.style) {
+              child.style.minWidth = '0';
+              child.style.flex = '1';
+              child.style.overflow = 'hidden';
+              child.style.textOverflow = 'ellipsis';
+              child.style.whiteSpace = 'nowrap';
+            }
           }
-        }
-        const firstChild = a.firstElementChild;
-        if (firstChild && firstChild !== badge) {
-          firstChild.style.minWidth = '0';
-          firstChild.style.flex = '1';
-          firstChild.style.overflow = 'hidden';
-          firstChild.style.textOverflow = 'ellipsis';
-          firstChild.style.whiteSpace = 'nowrap';
+        } else {
+          if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            const disp = window.getComputedStyle(a)?.display;
+            if (disp !== 'flex' && disp !== 'inline-flex') {
+              a.style.display = 'flex';
+              a.style.alignItems = 'center';
+              a.style.gap = '6px';
+            }
+          }
+          const firstChild = a.firstElementChild;
+          if (firstChild && firstChild !== badge) {
+            firstChild.style.minWidth = '0';
+            firstChild.style.flex = '1';
+            firstChild.style.overflow = 'hidden';
+            firstChild.style.textOverflow = 'ellipsis';
+            firstChild.style.whiteSpace = 'nowrap';
+          }
         }
         a.appendChild(badge);
       }
       const text = `${u.pct}%`;
       if (badge.textContent !== text) badge.textContent = text;
-      badge.title = `Context ${text} full (Context Monitor)`;
-      const toneColors = u.pct > 80
-        ? { bg: 'rgba(239, 68, 68, 0.16)', fg: '#f87171' }
-        : u.pct >= 50
-          ? { bg: 'rgba(245, 158, 11, 0.16)', fg: '#fbbf24' }
-          : { bg: 'rgba(16, 163, 127, 0.16)', fg: '#34d399' };
-      if (badge.style.backgroundColor !== toneColors.bg) badge.style.backgroundColor = toneColors.bg;
-      if (badge.style.color !== toneColors.fg) badge.style.color = toneColors.fg;
-      const activeId = typeof location !== 'undefined' ? chatIdFromHref(location.href) : null;
-      const isActiveRow = a.getAttribute('aria-current') === 'page' || (activeId && id === activeId);
-      badge.style.marginRight = isActiveRow ? '24px' : '0';
+      badge.title = isClaude ? `Context ${text} full (AI Supervisor)` : `Context ${text} full (Context Monitor)`;
+      if (isClaude) {
+        const bg = isDark ? 'rgb(18, 38, 27)' : 'rgb(220, 252, 231)';
+        const border = isDark ? '1px solid rgba(34, 197, 94, 0.45)' : '1px solid rgba(21, 128, 61, 0.45)';
+        const fg = isDark ? 'rgb(244, 244, 245)' : 'rgb(15, 23, 42)';
+        if (badge.style.backgroundColor !== bg) badge.style.backgroundColor = bg;
+        if (badge.style.border !== border) badge.style.border = border;
+        if (badge.style.color !== fg) badge.style.color = fg;
+        badge.style.marginRight = '4px';
+      } else {
+        const toneColors = u.pct > 80
+          ? { bg: 'rgba(239, 68, 68, 0.16)', fg: '#f87171' }
+          : u.pct >= 50
+            ? { bg: 'rgba(245, 158, 11, 0.16)', fg: '#fbbf24' }
+            : { bg: 'rgba(16, 163, 127, 0.16)', fg: '#34d399' };
+        if (badge.style.backgroundColor !== toneColors.bg) badge.style.backgroundColor = toneColors.bg;
+        if (badge.style.color !== toneColors.fg) badge.style.color = toneColors.fg;
+        const activeId = typeof location !== 'undefined' ? chatIdFromHref(location.href) : null;
+        const isActiveRow = a.getAttribute('aria-current') === 'page' || (activeId && id === activeId);
+        badge.style.marginRight = isActiveRow ? '24px' : '0';
+      }
     }
   }
 

@@ -49,12 +49,16 @@ export function runExcelWriterTests() {
 
   // 2. Formula Injection Risk Detection
   {
-    assert('isFormulaRisk detects =, +, -, @ prefixes',
+    assert('isFormulaRisk detects =, +, -, @, tab, and CR prefixes',
       isFormulaRisk('=cmd|') &&
       isFormulaRisk('+SUM(A1)') &&
       isFormulaRisk('-10+20') &&
       isFormulaRisk('@SUM(A1:A5)') &&
-      isFormulaRisk('  =TRIMMED'));
+      isFormulaRisk('  =TRIMMED') &&
+      isFormulaRisk('\t=cmd|') &&
+      isFormulaRisk('\tPlain') &&
+      isFormulaRisk('\r=1+1') &&
+      isFormulaRisk('\rPlain'));
 
     assert('isFormulaRisk permits safe plain strings and numbers',
       !isFormulaRisk('Normal text') &&
@@ -97,7 +101,9 @@ export function runExcelWriterTests() {
     const headers = ['Metric', 'Formula Risk', 'Number'];
     const rows = [
       ['Page Load', '=cmd| /c calc', 100],
-      ['Latency', '+cmd|evil', 50]
+      ['Latency', '+cmd|evil', 50],
+      ['Tab Prefix', '\t=SUM(1,2)', 10],
+      ['CR Prefix', '\r+1', 20]
     ];
     const sheetXml = buildWorksheetXml(headers, rows);
 
@@ -107,9 +113,11 @@ export function runExcelWriterTests() {
     assert('buildWorksheetXml applies header style s="1"',
       sheetXml.includes('s="1"'));
 
-    assert('buildWorksheetXml applies quotePrefix style s="2" to formula risk cells',
+    assert('buildWorksheetXml applies quotePrefix style s="2" to formula risk cells including tab and CR',
       sheetXml.includes('s="2" t="inlineStr"><is><t>=cmd| /c calc</t></is></c>') &&
-      sheetXml.includes('s="2" t="inlineStr"><is><t>+cmd|evil</t></is></c>'));
+      sheetXml.includes('s="2" t="inlineStr"><is><t>+cmd|evil</t></is></c>') &&
+      sheetXml.includes('s="2" t="inlineStr"><is><t>\t=SUM(1,2)</t></is></c>') &&
+      sheetXml.includes('s="2" t="inlineStr"><is><t>\r+1</t></is></c>'));
 
     assert('buildWorksheetXml preserves numeric values with <v>',
       sheetXml.includes('<c r="C2" s="0"><v>100</v></c>'));

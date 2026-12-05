@@ -30,16 +30,20 @@ export function claudeAdapter(viewState = {}, _settings = {}) {
     if (!viewState) return { rows: [], context: undefined };
 
     const limits = Array.isArray(viewState.limits) ? viewState.limits : [];
+    const limitsStatus = viewState.limitsStatus || (limits.length === 0 ? 'unavailable' : 'ready');
+    const limitsError = viewState.limitsError || null;
+    const missingState = limitsStatus === 'loading' ? 'loading' : (limitsStatus === 'error' ? 'error' : 'unknown');
+    const missingNote = limitsStatus === 'loading' ? 'Loading...' : (limitsStatus === 'error' ? (limitsError || 'Failed to load') : undefined);
     const rows = [];
 
     // Session (5h) row: always present for Claude
     const session = limits.find(l => l.id === '5h' || l.key === '5h' || l.key === 'session' || l.label?.toLowerCase().includes('session') || l.label?.toLowerCase().includes('5h'));
     const sessionPct = (session && typeof session.percent === 'number' && Number.isFinite(session.percent))
       ? Math.round(session.percent)
-      : (limits.length === 0 ? 0 : undefined);
+      : undefined;
     const sessionState = sessionPct !== undefined
       ? threshold(sessionPct).state
-      : (session?.blocked ? 'danger' : 'unknown');
+      : (session?.blocked ? 'danger' : missingState);
 
     if (session || limits.length === 0) {
       rows.push({
@@ -48,18 +52,18 @@ export function claudeAdapter(viewState = {}, _settings = {}) {
         percent: sessionPct,
         resetsAt: session?.resetsAt ? (typeof session.resetsAt === 'number' ? new Date(session.resetsAt).toISOString() : String(session.resetsAt)) : undefined,
         source: session?.estimated ? 'estimated' : 'measured',
-        note: session?.note
+        note: session?.note ?? (sessionPct === undefined ? missingNote : undefined)
       });
     }
 
-    // Weekly row: always present for Claude
+    // Weekly row: always present for Claude; never fabricate 0% when missing/loading/error
     const weekly = limits.find(l => l.key === 'weekly' || l.label?.toLowerCase().includes('weekly') || l.label?.toLowerCase().includes('7d'));
     const weeklyPct = (weekly && typeof weekly.percent === 'number' && Number.isFinite(weekly.percent))
       ? Math.round(weekly.percent)
-      : (limits.length === 0 ? 0 : undefined);
+      : undefined;
     const weeklyState = weeklyPct !== undefined
       ? threshold(weeklyPct).state
-      : (weekly?.blocked ? 'danger' : 'unknown');
+      : (weekly?.blocked ? 'danger' : missingState);
 
     if (weekly || limits.length === 0) {
       rows.push({
@@ -68,7 +72,7 @@ export function claudeAdapter(viewState = {}, _settings = {}) {
         percent: weeklyPct,
         resetsAt: weekly?.resetsAt ? (typeof weekly.resetsAt === 'number' ? new Date(weekly.resetsAt).toISOString() : String(weekly.resetsAt)) : undefined,
         source: weekly?.estimated ? 'estimated' : 'measured',
-        note: weekly?.note
+        note: weekly?.note ?? (weeklyPct === undefined ? missingNote : undefined)
       });
     }
 

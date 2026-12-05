@@ -83,7 +83,11 @@ export class ProviderCoordinator {
     this._streamLimits = null;
     this._accountLimits = null;
     this._accountLimitsAt = 0;
+    this._accountLimitsState = provider.fetchUsage ? 'loading' : 'idle';
+    this._accountLimitsError = null;
     this._storedWindow = null;
+    this._lastTurnRefs = [];
+    this._jumpTimer = null;
     this._ensurePanel();
   }
 
@@ -94,7 +98,7 @@ export class ProviderCoordinator {
         runtime: chrome.runtime,
         page: this.overlayUI.page,
         getState: () => this._lastViewState || toWidgetState(null, { provider: this.provider.name }),
-        actions: { refresh: () => this.refresh(), diagnostics: () => this.getDiagnostics() }
+        actions: { refresh: () => this.refresh(), diagnostics: () => this.getDiagnostics(), scrollToMessage: (target) => this.scrollToMessage(target) }
       });
     }
   }
@@ -233,6 +237,90 @@ export class ProviderCoordinator {
     await this.handleDOMChange({ isRefresh: true, forceApi: true });
   }
 
+  /**
+   * Smoothly scrolls the active conversation to a message identified by stable id (or turn fallback)
+   * and highlights it briefly without submitting or navigating.
+   * @param {{ id?: string|null, turn?: number|null }|string} target
+   */
+  async scrollToMessage(target = {}) {
+    if (typeof document === 'undefined') return false;
+    const rawId = typeof target === 'string' ? target : (target?.id ?? null);
+    const id = rawId ? String(rawId).replace(/-tool$/, '') : null;
+    const turnHint = typeof target === 'object' && typeof target?.turn === 'number' ? target.turn : null;
+    const reduced = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const behavior = reduced ? 'auto' : 'smooth';
+
+    // 1. Direct stable id attribute match
+    let el = null;
+    if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
+      el = document.querySelector(`[data-message-id="${id}"], [data-testid="${id}"], [id="${id}"]`);
+    }
+
+    // 2. Nav rail fast path for user messages (handles long virtualized Claude threads)
+    if (!el && id && this.navRail && Array.isArray(this.navRail.messages)) {
+      const railIdx = this.navRail.messages.findIndex(m => m && m.id === id);
+      if (railIdx >= 0 && typeof this.navRail.jumpToIndex === 'function') {
+        await this.navRail.jumpToIndex(railIdx);
+        return true;
+      }
+    }
+
+    // 3. Authoritative non-tool turn alignment against rendered conversation DOM turns
+    const combinedSel = [this.provider?.userSelector, this.provider?.replySelector].filter(Boolean).join(', ');
+    const queryTurns = () => {
+      if (!combinedSel) return [];
+      const rawNodes = Array.from(document.querySelectorAll(combinedSel));
+      const set = new Set(rawNodes);
+      return rawNodes.filter(n => {
+        for (let p = n.parentElement; p; p = p.parentElement) if (set.has(p)) return false;
+        return true;
+      });
+    };
+
+    if (!el) {
+      const domRefs = (this._lastTurnRefs || []).filter(t => t && t.role !== 'tool');
+      let targetIdx = id ? domRefs.findIndex(t => t.id === id) : -1;
+      if (targetIdx < 0 && turnHint !== null) {
+        targetIdx = domRefs.findIndex(t => t.turn === turnHint);
+        if (targetIdx < 0 && turnHint > 0) targetIdx = turnHint - 1;
+      }
+      if (targetIdx >= 0) {
+        let domNodes = queryTurns();
+        el = domNodes[targetIdx] || null;
+        if ((!el || el.isConnected === false) && domRefs.length > 1) {
+          const scroller = this.navRail?._findScrollContainer?.() || document.scrollingElement || document.documentElement;
+          const ratio = Math.min(1, Math.max(0, targetIdx / (domRefs.length - 1)));
+          for (let attempt = 0; attempt < 3 && !el; attempt++) {
+            if (scroller && typeof scroller.scrollTo === 'function') {
+              const top = Math.round(ratio * Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0)));
+              scroller.scrollTo({ top, behavior: 'auto' });
+            }
+            await new Promise(r => setTimeout(r, 180));
+            domNodes = queryTurns();
+            el = domNodes[targetIdx] || null;
+          }
+        }
+      }
+    }
+
+    if (!el || el.isConnected === false || typeof el.scrollIntoView !== 'function') return false;
+    el.scrollIntoView({ behavior, block: 'center' });
+    if (this.navRail && typeof this.navRail._highlightTarget === 'function') {
+      this.navRail._highlightTarget(el);
+    } else if (el.style) {
+      clearTimeout(this._jumpTimer);
+      const prevOutline = el.style.outline;
+      const prevOffset = el.style.outlineOffset;
+      el.style.outline = '2px solid rgba(34, 197, 94, 0.85)';
+      el.style.outlineOffset = '4px';
+      this._jumpTimer = setTimeout(() => {
+        el.style.outline = prevOutline;
+        el.style.outlineOffset = prevOffset;
+      }, 1400);
+    }
+    return true;
+  }
+
   _conversationRef(id) {
     return conversationRef(this.tokenizer, id);
   }
@@ -270,6 +358,7 @@ export class ProviderCoordinator {
         model: this._lastViewState?.model || this.latestState?.modelRaw || 'Unknown',
         source: this._api?.result ? 'api' : 'dom',
         isPartial: !this._api?.result,
+        evidenceType: this._lastViewState?.usageEvidenceType || (this._api?.result ? 'OBSERVED' : 'OBSERVED'),
         exportedAt: Date.now(),
         messages: rawMsgs.map((m, i) => ({
           id: m.id || `msg-${i}`,
@@ -278,6 +367,9 @@ export class ProviderCoordinator {
           blocks: m.text ? [{ type: 'paragraph', text: String(m.text) }] : []
         }))
       };
+    }
+    if (exportData && !exportData.evidenceType) {
+      exportData.evidenceType = this._lastViewState?.usageEvidenceType || 'OBSERVED';
     }
     return exportData;
   }
@@ -347,18 +439,28 @@ export class ProviderCoordinator {
     if (!this.provider.fetchUsage || typeof this.provider.fetchUsage !== 'function') return;
     const now = Date.now();
     if (!force && this._accountLimitsAt && (now - this._accountLimitsAt < API_TTL_MS)) return;
+    this._accountLimitsState = 'loading';
+    this._accountLimitsError = null;
     try {
       const limits = await this.provider.fetchUsage((p) => this._fetchJson(p));
       if (Array.isArray(limits) && limits.length > 0) {
         this._accountLimits = limits;
         this._accountLimitsAt = now;
+        this._accountLimitsState = 'ready';
         const key = this._limitKey('account');
         const fallbackKey = `limits:${this.provider.name}:account`;
         const store = typeof chrome !== 'undefined' ? chrome.storage?.local : null;
         store?.set({ [key]: { limits, at: now }, [fallbackKey]: { limits, at: now } }).catch(() => {});
-        this.handleDOMChange();
+        if (typeof location !== 'undefined') this.handleDOMChange();
+      } else {
+        this._accountLimitsState = 'unavailable';
+        if (typeof location !== 'undefined') this.handleDOMChange();
       }
-    } catch (_) {}
+    } catch (err) {
+      this._accountLimitsState = 'error';
+      this._accountLimitsError = err?.message || 'Usage API failed';
+      if (typeof location !== 'undefined') this.handleDOMChange();
+    }
   }
 
   /**
@@ -398,7 +500,20 @@ export class ProviderCoordinator {
     const serverLimits = apiLimits.length ? apiLimits : (this._accountLimits || []);
     const useStream = Boolean(streamed && (!serverLimits.length || (streamed.at || 0) >= (this._accountLimitsAt || this._api?.at || 0)));
     const now = Date.now();
-    const rawLimits = useStream ? streamed.limits : serverLimits;
+    const rawLimits = (() => {
+      const byKey = new Map();
+      const baseList = useStream ? serverLimits : (streamed?.limits || []);
+      const topList = useStream ? (streamed?.limits || []) : serverLimits;
+      for (const item of baseList) {
+        const k = item?.id || item?.key;
+        if (k) byKey.set(k, item);
+      }
+      for (const item of topList) {
+        const k = item?.id || item?.key;
+        if (k) byKey.set(k, item);
+      }
+      return Array.from(byKey.values());
+    })();
     const limits = rawLimits
       .map(l => (l.resetsAt && l.resetsAt <= now ? { ...l, percent: 0, resetsAt: null } : l));
 
@@ -627,6 +742,11 @@ export class ProviderCoordinator {
         intelligence: { health: state.intelligence.health.level, advice: state.intelligence.advice.title }
       };
       this.latestState = state;
+      this._lastTurnRefs = messages.map((m, i) => ({
+        id: m.id || null,
+        role: m.role,
+        turn: i + 1
+      }));
       if (!this._syncRouteVisibility()) return;
       if (this.navRail) {
         const userMsgs = messages.filter(m => m.role === 'user').map((m, i) => ({
@@ -649,7 +769,16 @@ export class ProviderCoordinator {
         this._lastSelectorHealthAt = nowMs;
       }
       state.diagnostics.selectorHealth = selectorHealth;
-      this.showState(toWidgetState(state, { provider: p.name, selectorHealth }));
+      const limitsStatus = state.limits.some(l => typeof l.percent === 'number' || typeof l.remaining === 'number' || l.note)
+        ? 'ready'
+        : this._accountLimitsState;
+      this.showState(toWidgetState(state, {
+        provider: p.name,
+        selectorHealth,
+        limitsStatus,
+        limitsError: this._accountLimitsError,
+        siteDark: this.overlayUI?._isDarkMode?.()
+      }));
       this.syncState(state);
     } catch (err) {
       console.error(`[Context Monitor] ${p.name} extraction error:`, err);

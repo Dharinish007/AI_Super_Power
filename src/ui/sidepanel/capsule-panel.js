@@ -33,6 +33,12 @@ export function CapsulePanel(parent, ctx) {
   const limitTextEl = h('div', 't', limitCard);
   h('div', 'm', limitCard, `${provider} can't write a Capsule right now. Use ⚡ Quick (no AI), or 🔀 make it in another AI.`);
 
+  // Selector health warning: composer not detected before the user clicks Insert
+  const composerWarnCard = h('div', 'card warn composer-warn hide', view);
+  composerWarnCard.setAttribute('role', 'status');
+  h('div', 't', composerWarnCard, 'Chat input box not detected');
+  h('div', 'm', composerWarnCard, 'Insert may fail because the chat box selector did not match. Use Copy to paste manually.');
+
   // A hand-off made on another chat or site, waiting to be pasted here
   const handoffCard = h('div', 'card hide', view);
   const handoffText = h('div', 't', handoffCard);
@@ -126,6 +132,7 @@ export function CapsulePanel(parent, ctx) {
   let watcher = null; // { from, stop } while waiting for the reply
   let current = 'idle';
   let limit = null; // Limit that blocks chatting here (chatLimitReached)
+  let composerMissing = false; // True when vm.selectorHealth reports composer missing
   let handoff = null; // Waiting hand-off (readHandoff)
 
   const mode = (m) => {
@@ -133,6 +140,7 @@ export function CapsulePanel(parent, ctx) {
     const idle = m === 'idle';
     const capture = idle && !isSkill; // AI capture exists only for Capsules
     show(limitCard, capture && Boolean(limit));
+    show(composerWarnCard, idle && composerMissing);
     show(handoffCard, capture && Boolean(handoff));
     show(create, capture);
     show(alt, capture);
@@ -331,10 +339,11 @@ export function CapsulePanel(parent, ctx) {
       line.textContent = cost.tooBig ? `${cost.text} · too big for this chat` : cost.text;
     });
     const btns = h('div', 'btns', card);
-    textButton(btns, 'Insert', onPage(async () => {
+    const insertBtn = textButton(btns, 'Insert', onPage(async () => {
       if (await ctx.page.fill(fmt(capsule))) ctx.toast(isSkill ? 'Skill added: write your question and send' : 'Inserted: add your question and send');
       else copy(capsule, 'Chat box not found: copied instead');
     }));
+    if (composerMissing) insertBtn.dataset.tip = 'Chat box not detected; clicking Insert will fall back to Copy';
     textButton(btns, 'Copy', () => copy(capsule, 'Copied'));
     // Update: this AI rewrites the Capsule with this chat's new progress; saving replaces it
     if (!isSkill) {
@@ -359,15 +368,24 @@ export function CapsulePanel(parent, ctx) {
     }, 'btn danger');
   }
 
-  /** @param {Object} vm Widget view state: limits, and this chat's window for the cost lines */
+  /** @param {Object} vm Widget view state: limits, selectorHealth, and this chat's window for the cost lines */
   function setView(vm) {
     if (ctx.page.provider !== tokenProvider) { tokenProvider = ctx.page.provider; tokenCache.clear(); view_.sig = null; }
     limit = chatLimitReached(vm?.limits);
+    const sh = vm?.selectorHealth;
+    const nextComposerMissing = Boolean(
+      sh && (
+        (Array.isArray(sh.missingRequired) && sh.missingRequired.includes('composer')) ||
+        (Array.isArray(sh.results) && sh.results.some(r => r && r.name === 'composer' && r.found === false))
+      )
+    );
+    const composerChanged = nextComposerMissing !== composerMissing;
+    composerMissing = nextComposerMissing;
     const contextLimit = vm?.contextLimit || null;
     const remaining = Number.isFinite(vm?.remainingTokens) ? vm.remainingTokens : null;
     // Cost lines change with the window or the room left (to the nearest 1K): re-render only then
     const sig = `${contextLimit}|${remaining === null ? '' : Math.round(remaining / 1000)}`;
-    if (sig !== view_.sig) {
+    if (sig !== view_.sig || composerChanged) {
       view_ = { sig, contextLimit, remaining };
       renderList();
     }
@@ -474,5 +492,5 @@ export function CapsulePanel(parent, ctx) {
   // Quick (no AI) when the site's limit is reached
   const capture = () => (limit ? quickBtn : create).click();
 
-  return { view, refresh, setView, capture, stop: stopWaiting };
+  return { view, refresh, setView, capture, handoff: () => handoffBtn.click(), stop: stopWaiting };
 }

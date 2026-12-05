@@ -258,6 +258,50 @@ export function isConversationExportData(data) {
   );
 }
 
+const EXPORT_EVIDENCE_TYPES = new Set(['EXACT', 'OBSERVED', 'ESTIMATED', 'UNKNOWN']);
+
+/**
+ * Resolves consistent provider, model, source, and evidence labels across all export paths
+ * (ExportDialog, side panel Export Chat, and checkpoint export).
+ * @param {Object} [meta]
+ * @returns {{
+ *   provider: string,
+ *   model: string,
+ *   sourceType: 'api'|'dom'|'unknown',
+ *   sourceLabel: string,
+ *   evidenceType: 'EXACT'|'OBSERVED'|'ESTIMATED'|'UNKNOWN',
+ *   usageEstimated: boolean
+ * }}
+ */
+export function resolveExportMeta(meta = {}) {
+  const provider = meta.provider || 'AI Assistant';
+  const model = meta.model || 'Unknown';
+  const rawSource = String(meta.source || '').toLowerCase();
+  const isDom = rawSource === 'dom' || rawSource.startsWith('dom_') || rawSource.startsWith('page text') || meta.isPartial === true;
+  const isApi = !isDom && (rawSource === 'api' || rawSource === 'authoritative' || rawSource.startsWith('full conversation'));
+  const sourceType = isDom ? 'dom' : (isApi ? 'api' : 'unknown');
+  const sourceLabel = sourceType === 'dom'
+    ? 'Page Text (DOM Fallback)'
+    : (sourceType === 'api' ? 'Authoritative API' : (meta.source ? String(meta.source) : 'Page Text (DOM Fallback)'));
+
+  const explicitEv = EXPORT_EVIDENCE_TYPES.has(meta.evidenceType)
+    ? meta.evidenceType
+    : (EXPORT_EVIDENCE_TYPES.has(meta.usageEvidenceType) ? meta.usageEvidenceType : null);
+  const defaultEv = meta.defaultEvidenceType && EXPORT_EVIDENCE_TYPES.has(meta.defaultEvidenceType)
+    ? meta.defaultEvidenceType
+    : (sourceType === 'api' || sourceType === 'dom' ? 'OBSERVED' : 'UNKNOWN');
+  const evidenceType = explicitEv || defaultEv;
+
+  return {
+    provider,
+    model,
+    sourceType,
+    sourceLabel,
+    evidenceType,
+    usageEstimated: evidenceType !== 'EXACT'
+  };
+}
+
 /**
  * Counts total blocks and unsupported blocks in export data.
  * @param {ConversationExportData} data

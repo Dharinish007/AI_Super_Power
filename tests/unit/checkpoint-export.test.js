@@ -34,7 +34,24 @@ export function runCheckpointExportTests() {
   assert('Includes title in header', md.includes('# Checkpoint Export: Test Conversation'));
   assert('Includes Carry-over Summary section', md.includes('## Carry-over Summary'));
   assert('Includes Model in summary', md.includes('Claude 3.5 Sonnet'));
-  assert('Includes context percentage in summary', md.includes('23%'));
+  assert('Includes context percentage with estimate cue by default', md.includes('~23% est.') && md.includes(`~${(45000).toLocaleString()} tokens est.`) && md.includes('- **Evidence**: ESTIMATED'));
+
+  const exactMd = buildCheckpointMarkdown(sampleMessages, {
+    title: 'Exact Checkpoint',
+    provider: 'ChatGPT',
+    model: 'GPT-5',
+    source: 'api',
+    evidenceType: 'EXACT',
+    usedTokens: 45000,
+    contextLimit: 200000,
+    percentage: 22.5
+  });
+  assert('Exact checkpoint includes Provider/Source/Evidence without est. cue',
+    exactMd.includes('- **Provider**: ChatGPT') &&
+    exactMd.includes('- **Source**: Authoritative API') &&
+    exactMd.includes('- **Evidence**: EXACT') &&
+    exactMd.includes(`${(45000).toLocaleString()} tokens / ${(200000).toLocaleString()} tokens (23%)`) &&
+    !exactMd.includes('est.'));
 
   // 2. Filters ONLY user messages
   assert('Exports only user messages (3 user messages)', md.includes('3 user message(s)'));

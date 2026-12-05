@@ -49,6 +49,15 @@ export async function runStripAdaptersTests() {
   assert('Claude shows msgsLeft = 28', cRes.msgsLeft === 28);
   assert('Claude adapter never throws on malformed state', claudeAdapter(null).rows.length === 0);
 
+  const cErr = claudeAdapter({ provider: 'Claude', limits: [], limitsStatus: 'error', limitsError: 'HTTP error 500' });
+  const cLoad = claudeAdapter({ provider: 'Claude', limits: [], limitsStatus: 'loading' });
+  assert('Claude error/loading limits never fabricate 0%',
+    cErr.rows.length === 2 &&
+    cErr.rows[0].percent === undefined && cErr.rows[1].percent === undefined &&
+    cErr.rows[1].state === 'error' &&
+    cLoad.rows[0].percent === undefined && cLoad.rows[1].percent === undefined &&
+    cLoad.rows[1].state === 'loading');
+
   // 3. Gemini Adapter Tests
   const geminiState = {
     provider: 'Gemini',

@@ -245,6 +245,8 @@ export async function runExportDialogTests() {
 
       const unkNotice = card.querySelector('.asp-unsupported-notice');
       assert('unsupported block notice is displayed', Boolean(unkNotice) && unkNotice.textContent.includes('1 unsupported item(s)'));
+      assert('dialog summary displays unified source and evidence labels',
+        card.textContent.includes('Page Text (DOM Fallback)') && card.textContent.includes('OBSERVED'));
 
       // Execution test
       let closed = false;
@@ -374,7 +376,78 @@ export async function runExportDialogTests() {
       fallbackDialog.executeExport();
       assert('Claude PDF export falls back to HTML download when tab handoff fails', downloaded === true);
 
+      // Escape test on Claude Print HTML route
+      sentMessage = null;
+      globalThis.chrome = {
+        runtime: {
+          sendMessage(msg, cb) {
+            sentMessage = msg;
+            mockSessionStorage.set({ [EXPORT_STORAGE_KEY]: { html: msg.payload.html, createdAt: Date.now() } })
+              .then(() => cb?.({ success: true }));
+          }
+        }
+      };
+      const claudeXssDialog = new ExportDialog({
+        data: {
+          title: '<script>alert("xss-title")</script>',
+          provider: 'Claude',
+          model: '<img src=x onerror=alert(1)>',
+          source: 'api',
+          messages: [{ role: 'user', blocks: [createParagraphBlock('"><svg onload=alert(2)>')] }]
+        },
+        defaultFormat: 'pdf'
+      });
+      claudeXssDialog.executeExport();
+      await new Promise((r) => setTimeout(r, 10));
+      const claudeHtml = sentMessage?.payload?.html || '';
+      assert('Claude Print HTML route escapes XSS payloads in title, model, and message body',
+        claudeHtml.includes('&lt;script&gt;alert(&quot;xss-title&quot;)&lt;/script&gt;') &&
+        claudeHtml.includes('&lt;img src=x onerror=alert(1)&gt;') &&
+        claudeHtml.includes('&quot;&gt;&lt;svg onload=alert(2)&gt;') &&
+        !claudeHtml.includes('<script>alert(') &&
+        !claudeHtml.includes('<img src=x') &&
+        !claudeHtml.includes('<svg onload='));
+
       globalThis.chrome = origChrome;
+    }
+
+    // Test E: ChatGPT / Gemini Print HTML route escapes XSS payloads
+    {
+      const writtenHtml = [];
+      const prevOpen = globalThis.window.open;
+      globalThis.window.open = () => ({
+        document: {
+          open() {},
+          write(html) { writtenHtml.push(html); },
+          close() {}
+        }
+      });
+
+      for (const provider of ['ChatGPT', 'Gemini']) {
+        const dialog = new ExportDialog({
+          data: {
+            title: `<script>alert("${provider}")</script>`,
+            provider,
+            model: '<b onmouseover=alert(1)>Model</b>',
+            source: 'dom',
+            messages: [{ role: 'assistant', blocks: [createParagraphBlock('<img src=x onerror=alert(9)>')] }]
+          },
+          defaultFormat: 'pdf'
+        });
+        dialog.executeExport();
+      }
+      globalThis.window.open = prevOpen;
+
+      assert('ChatGPT and Gemini Print HTML routes write escaped HTML without raw XSS tags',
+        writtenHtml.length === 2 &&
+        writtenHtml[0].includes('&lt;script&gt;alert(&quot;ChatGPT&quot;)&lt;/script&gt;') &&
+        writtenHtml[1].includes('&lt;script&gt;alert(&quot;Gemini&quot;)&lt;/script&gt;') &&
+        writtenHtml.every(h =>
+          h.includes('&lt;b onmouseover=alert(1)&gt;Model&lt;/b&gt;') &&
+          h.includes('&lt;img src=x onerror=alert(9)&gt;') &&
+          !h.includes('<script>alert(') &&
+          !h.includes('<img src=x')
+        ));
     }
 
   } finally {

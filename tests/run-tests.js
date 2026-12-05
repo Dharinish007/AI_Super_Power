@@ -44,6 +44,7 @@ import { runTableExtractorTests } from './unit/table-extractor.test.js';
 import { runExcelWriterTests } from './unit/excel-writer.test.js';
 import { runExportDialogTests } from './unit/export-dialog.test.js';
 import { runNavRailTests } from './unit/nav-rail.test.js';
+import { runSidepanelUiTests } from './unit/sidepanel-ui.test.js';
 
 const SUITES = [
   runTokenizerTests,
@@ -87,7 +88,8 @@ const SUITES = [
   runExcelWriterTests, // Chat Export toExcel OpenXML writer (P5)
   runExportDialogTests, // Chat Export UI Dialog & Drawer wiring (P3)
   runContextMonitorModelTests, // Context Monitor pure view-model
-  runNavRailTests // Claude Message Navigation Rail
+  runNavRailTests, // Claude Message Navigation Rail
+  runSidepanelUiTests // Sidepanel context model helpers
 ];
 
 console.log('========================================================');
