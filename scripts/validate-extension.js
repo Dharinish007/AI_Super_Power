@@ -64,9 +64,20 @@ for (const [size, iconRelPath] of Object.entries(manifest.action?.default_icon |
 
 for (const resGroup of manifest.web_accessible_resources || []) {
   for (const resFile of resGroup.resources || []) {
-    const resPath = path.join(rootDir, resFile);
-    assert(fs.existsSync(resPath), `Web accessible resource exists: ${resFile}`);
+    if (resFile.endsWith('/*')) {
+      const dirRel = resFile.slice(0, -2);
+      const dirAbs = path.join(rootDir, dirRel);
+      const entries = fs.existsSync(dirAbs) ? fs.readdirSync(dirAbs, { withFileTypes: true }).filter(e => e.isFile()) : [];
+      assert(entries.length > 0, `Web accessible resource directory has files: ${resFile}`);
+    } else {
+      const resPath = path.join(rootDir, resFile);
+      assert(fs.existsSync(resPath), `Web accessible resource exists: ${resFile}`);
+    }
   }
+}
+
+for (const vendorFile of ['assets/vendor/docx.mjs', 'assets/vendor/pdfmake.min.js', 'assets/vendor/vfs_fonts.js']) {
+  assert(fs.existsSync(path.join(rootDir, vendorFile)), `Vendor bundle exists: ${vendorFile}`);
 }
 
 for (const cs of manifest.content_scripts || []) {
@@ -84,10 +95,8 @@ assert(manifest.permissions.every(p => ['storage', 'unlimitedStorage', 'sidePane
 const SUPPORTED_HOSTS = ['https://chatgpt.com/*', 'https://chat.openai.com/*', 'https://claude.ai/*', 'https://gemini.google.com/*'];
 assert(JSON.stringify([...(manifest.host_permissions || [])].sort()) === JSON.stringify([...SUPPORTED_HOSTS].sort()), 'Host permissions scoped exactly to ChatGPT, Claude and Gemini');
 
-// 5. Config & export tab files check (config is inlined into content-script.js by the build)
+// 5. Config files check (config is inlined into content-script.js by the build)
 assert(fs.existsSync(path.join(rootDir, 'config', 'model-limits.json')), 'config/model-limits.json exists');
-assert(fs.existsSync(path.join(rootDir, 'export', 'export.html')), 'export/export.html exists');
-assert(fs.existsSync(path.join(rootDir, 'export', 'export.js')), 'export/export.js exists');
 
 console.log('\n--- Verification Result ---');
 if (errorCount === 0) {

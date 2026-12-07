@@ -62,41 +62,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (chrome.action) chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
 });
 
-const EXPORT_STORAGE_KEY = 'export:pending';
-
-function newExportId() {
-  return globalThis.crypto?.randomUUID
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-// Context updates and export-tab handoff from content scripts
+// Context updates from content scripts
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.type === 'OPEN_EXPORT_TAB') {
-    const html = message.payload?.html;
-    if (typeof html !== 'string' || !html) {
-      sendResponse({ success: false, error: 'Missing export HTML' });
-      return false;
-    }
-    (async () => {
-      try {
-        if (!chrome.storage?.session || !chrome.tabs?.create) {
-          sendResponse({ success: false, error: 'Session storage or tabs API unavailable' });
-          return;
-        }
-        const id = newExportId();
-        await chrome.storage.session.set({
-          [`${EXPORT_STORAGE_KEY}:${id}`]: { html, createdAt: Date.now() }
-        });
-        await chrome.tabs.create({ url: chrome.runtime.getURL(`export/export.html?id=${encodeURIComponent(id)}`) });
-        sendResponse({ success: true });
-      } catch (err) {
-        sendResponse({ success: false, error: err?.message || 'Failed to open export tab' });
-      }
-    })();
-    return true; // Keep channel open for async response
-  }
-
   if (message?.type !== 'CONTEXT_UPDATED') return false;
   if (typeof sender?.tab?.id !== 'number') {
     sendResponse({ success: false });

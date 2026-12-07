@@ -189,27 +189,22 @@ export class ClaudeMessageParser {
       // 1. Content blocks
       if (Array.isArray(m.content) && m.content.length > 0) {
         for (const part of m.content) {
-          if (part.type === 'text' && part.text) {
-            blocks.push(...parseMarkdownBlocks(part.text));
-          } else if (part.type === 'tool_use') {
-            blocks.push(createUnknownBlock(
-              `Tool call: ${part.name || 'tool'}`,
-              'tool_use',
-              JSON.stringify(part.input ?? {})
-            ));
-          } else if (part.type === 'tool_result') {
-            const content = Array.isArray(part.content)
-              ? part.content.map(x => x.text || '').join('\n')
-              : String(part.content ?? '');
-            if (content) {
-              blocks.push(createParagraphBlock(`[Tool Output]:\n${content}`));
-            }
-          } else if (part.type === 'thinking') {
-            // Internal thinking is skipped by backend in future turns;
-            // if present in leaf, tag as collapsible thought or skip
+          const partType = String(part?.type || '').toLowerCase();
+          const partName = String(part?.name || '').toLowerCase();
+          if (
+            partType === 'tool_use' ||
+            partType === 'tool_result' ||
+            partType === 'thinking' ||
+            partType.includes('memory') ||
+            partName.includes('memory')
+          ) {
             continue;
+          }
+          if (part.type === 'text' && part.text) {
+            if (part.source === 'memory') continue;
+            blocks.push(...parseMarkdownBlocks(part.text));
           } else {
-            // Any other block type: NEVER silently drop!
+            // Any other non-tool block type: NEVER silently drop!
             blocks.push(createUnknownBlock(
               `Unsupported block type: ${part.type || 'unknown'}`,
               part.type,
@@ -224,6 +219,9 @@ export class ClaudeMessageParser {
       // 2. Attachments
       const attachments = m.attachments || [];
       for (const a of attachments) {
+        if (String(a?.file_type || '').toLowerCase() === 'memory' || a?.source === 'memory') {
+          continue;
+        }
         blocks.push(createAttachmentBlock(
           a.file_name || 'attachment',
           a.extracted_content || '',
@@ -234,6 +232,9 @@ export class ClaudeMessageParser {
       // 3. Stored files
       const storedFiles = [...(m.files || []), ...(m.files_v2 || [])];
       for (const f of storedFiles) {
+        if (String(f?.file_kind || '').toLowerCase() === 'memory' || f?.source === 'memory') {
+          continue;
+        }
         blocks.push(createAttachmentBlock(
           f.file_name || 'file',
           '',

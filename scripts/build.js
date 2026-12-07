@@ -27,7 +27,7 @@ const o200kRaw = read('node_modules', 'js-tiktoken', 'dist', 'ranks', 'o200k_bas
 /** A module's source without its import/export syntax, for inlining into the content script IIFE. */
 function readCleanModule(file) {
   return read(file)
-    .replace(/^import\s+[^;\n]+from\s+[^;\n]+;/gm, '')
+    .replace(/^import\s+[\s\S]*?from\s+[^;\n]+;/gm, '')
     .replace(/^export\s*\{[^}]+\};?/gm, '')
     .replace(/^export\s+default\s+/gm, '')
     .replace(/^export\s+/gm, '');
@@ -45,11 +45,13 @@ const MODULES = [
   'src/engine/context-calculator.js',
   'src/engine/context-advisor.js',
   'src/engine/export/types.js',
+  'src/engine/export/filename.js',
+  'src/engine/export/table-matrix.js',
   'src/engine/export/markdown-exporter.js',
-  'src/ui/shared/print-styles.js',
-  'src/engine/export/print-html-exporter.js',
   'src/engine/export/table-extractor.js',
   'src/engine/export/excel-writer.js',
+  'src/engine/export/docx-exporter.js',
+  'src/engine/export/pdf-exporter.js',
 
   // ── Network observer (isolated-world bridge receiver) ────────────────────
   'network/request-observer.js',
@@ -187,6 +189,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     new Function(bundledSidePanel);
   } catch (syntaxErr) {
     console.error('[Build Error] Syntax error in a bundle:', syntaxErr);
+    process.exit(1);
+  }
+
+  const CONTENT_SCRIPT_BUDGET_BYTES = 3396790; // 3,087,991 bytes measured after Stage 4 + 10%
+  const contentScriptBytes = Buffer.byteLength(bundledContentScript, 'utf8');
+  console.log(`[Build] content/content-script.js size: ${contentScriptBytes} bytes (budget: ${CONTENT_SCRIPT_BUDGET_BYTES} bytes)`);
+  if (contentScriptBytes > CONTENT_SCRIPT_BUDGET_BYTES) {
+    console.error(`[Build Error] content/content-script.js exceeds size budget (${contentScriptBytes} > ${CONTENT_SCRIPT_BUDGET_BYTES} bytes)`);
     process.exit(1);
   }
 

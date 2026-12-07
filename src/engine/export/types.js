@@ -6,7 +6,7 @@
  *
  * @typedef {'user'|'assistant'|'system'|'tool'} MessageRole
  *
- * @typedef {'paragraph'|'heading'|'code'|'table'|'list'|'blockquote'|'attachment'|'unknown'} BlockType
+ * @typedef {'paragraph'|'heading'|'code'|'table'|'list'|'blockquote'|'attachment'|'image'|'footnote'|'artifact'|'math'|'unknown'} BlockType
  *
  * @typedef {Object} ParagraphBlock
  * @property {'paragraph'} type
@@ -23,16 +23,38 @@
  * @property {string} [language]
  * @property {string} [filename]
  *
+ * @typedef {Object} TableCell
+ * @property {string} text
+ * @property {number} [rowSpan]
+ * @property {number} [colSpan]
+ *
+ * @typedef {Object} TableMatrix
+ * @property {string[]} headers
+ * @property {string[][]} [headerRows]
+ * @property {string[][]} rows
+ * @property {number} colCount
+ * @property {string|null} [caption]
+ *
  * @typedef {Object} TableBlock
  * @property {'table'} type
  * @property {string[]} headers
  * @property {string[][]} rows
+ * @property {Array<Array<string|TableCell>>} [headerRows]
+ * @property {Array<Array<string|TableCell>>} [rawRows]
+ * @property {TableMatrix} [matrix]
  * @property {string} [caption]
+ *
+ * @typedef {Object} NestedListItem
+ * @property {string} text
+ * @property {boolean} [ordered]
+ * @property {ListItem[]} [items]
+ *
+ * @typedef {string|NestedListItem} ListItem
  *
  * @typedef {Object} ListBlock
  * @property {'list'} type
  * @property {boolean} ordered
- * @property {string[]} items
+ * @property {ListItem[]} items
  *
  * @typedef {Object} BlockquoteBlock
  * @property {'blockquote'} type
@@ -45,13 +67,34 @@
  * @property {string} [extractedText]
  * @property {boolean} [hasUnknownContent]
  *
+ * @typedef {Object} ImageBlock
+ * @property {'image'} type
+ * @property {string} alt
+ * @property {string} src
+ *
+ * @typedef {Object} FootnoteBlock
+ * @property {'footnote'} type
+ * @property {number} number
+ * @property {string} title
+ * @property {string} url
+ *
+ * @typedef {Object} ArtifactBlock
+ * @property {'artifact'} type
+ * @property {string} title
+ * @property {string} url
+ *
+ * @typedef {Object} MathBlock
+ * @property {'math'} type
+ * @property {string} tex
+ * @property {boolean} [display]
+ *
  * @typedef {Object} UnknownBlock
  * @property {'unknown'} type
  * @property {string} [rawType]
  * @property {string} summary
  * @property {string} [rawSnippet]
  *
- * @typedef {ParagraphBlock|HeadingBlock|CodeBlock|TableBlock|ListBlock|BlockquoteBlock|AttachmentBlock|UnknownBlock} Block
+ * @typedef {ParagraphBlock|HeadingBlock|CodeBlock|TableBlock|ListBlock|BlockquoteBlock|AttachmentBlock|ImageBlock|FootnoteBlock|ArtifactBlock|MathBlock|UnknownBlock} Block
  *
  * @typedef {Object} Message
  * @property {string} id
@@ -115,37 +158,109 @@ export function createCodeBlock(code, language = '', filename = '') {
 }
 
 /**
+ * Normalizes a table cell value or cell object to plain text.
+ * @param {string|number|TableCell|null|undefined} cell
+ * @returns {string}
+ */
+function cellToText(cell) {
+  if (cell && typeof cell === 'object') {
+    return String(cell.text ?? cell.value ?? '').trim();
+  }
+  return String(cell ?? '').trim();
+}
+
+/**
+ * Checks whether any row contains span-aware cell objects.
+ * @param {Array<Array<unknown>>} rows
+ * @returns {boolean}
+ */
+function hasSpanCells(rows) {
+  return Array.isArray(rows) && rows.some(
+    row => Array.isArray(row) && row.some(c => c && typeof c === 'object')
+  );
+}
+
+/**
  * Creates a TableBlock.
- * @param {string[]} headers
- * @param {string[][]} rows
+ * @param {Array<string|TableCell>} headers
+ * @param {Array<Array<string|TableCell>>} rows
  * @param {string} [caption]
+ * @param {Object} [options]
+ * @param {Array<Array<string|TableCell>>} [options.headerRows]
+ * @param {Array<Array<string|TableCell>>} [options.rawRows]
+ * @param {TableMatrix} [options.matrix]
  * @returns {TableBlock}
  */
-export function createTableBlock(headers = [], rows = [], caption = '') {
-  const normHeaders = Array.isArray(headers) ? headers.map(h => String(h || '').trim()) : [];
+export function createTableBlock(headers = [], rows = [], caption = '', options = {}) {
+  const normHeaders = Array.isArray(headers) ? headers.map(cellToText) : [];
   const normRows = Array.isArray(rows)
-    ? rows.map(r => (Array.isArray(r) ? r.map(c => String(c || '').trim()) : []))
+    ? rows.map(r => (Array.isArray(r) ? r.map(cellToText) : []))
     : [];
-  return {
+  const block = {
     type: 'table',
     headers: normHeaders,
     rows: normRows,
     caption: caption ? String(caption).trim() : undefined
   };
+
+  if (Array.isArray(options?.headerRows)) {
+    block.headerRows = options.headerRows;
+  } else if (Array.isArray(headers) && headers.some(h => h && typeof h === 'object')) {
+    block.headerRows = [headers];
+  }
+
+  if (Array.isArray(options?.rawRows)) {
+    block.rawRows = options.rawRows;
+  } else if (hasSpanCells(rows)) {
+    block.rawRows = rows;
+  }
+
+  if (options?.matrix && typeof options.matrix === 'object') {
+    block.matrix = options.matrix;
+  }
+
+  return block;
+}
+
+/**
+ * Recursively normalizes list items (strings or nested item objects).
+ * @param {Array<ListItem>} items
+ * @returns {ListItem[]}
+ */
+function normalizeListItems(items) {
+  if (!Array.isArray(items)) return [];
+  const out = [];
+  for (const item of items) {
+    if (typeof item === 'string' || typeof item === 'number') {
+      out.push(String(item).trim());
+    } else if (item && typeof item === 'object') {
+      const subItems = normalizeListItems(item.items || item.children);
+      const normalized = {
+        text: String(item.text || '').trim()
+      };
+      if (item.ordered !== undefined) {
+        normalized.ordered = Boolean(item.ordered);
+      }
+      if (subItems.length > 0) {
+        normalized.items = subItems;
+      }
+      out.push(normalized);
+    }
+  }
+  return out;
 }
 
 /**
  * Creates a ListBlock.
- * @param {string[]} items
+ * @param {ListItem[]} items
  * @param {boolean} [ordered=false]
  * @returns {ListBlock}
  */
 export function createListBlock(items = [], ordered = false) {
-  const normItems = Array.isArray(items) ? items.map(i => String(i || '').trim()) : [];
   return {
     type: 'list',
     ordered: Boolean(ordered),
-    items: normItems
+    items: normalizeListItems(items)
   };
 }
 
@@ -176,6 +291,93 @@ export function createAttachmentBlock(name, extractedText = '', mimeType = '', h
     mimeType: mimeType ? String(mimeType) : undefined,
     extractedText: extractedText ? String(extractedText) : undefined,
     hasUnknownContent: Boolean(hasUnknownContent)
+  };
+}
+
+/**
+ * Creates an ImageBlock.
+ * @param {string|{ src?: string, alt?: string }} src
+ * @param {string} [alt='']
+ * @returns {ImageBlock}
+ */
+export function createImageBlock(src, alt = '') {
+  if (src && typeof src === 'object') {
+    return {
+      type: 'image',
+      alt: String(src.alt || '').trim(),
+      src: String(src.src || '').trim()
+    };
+  }
+  return {
+    type: 'image',
+    alt: String(alt || '').trim(),
+    src: String(src || '').trim()
+  };
+}
+
+/**
+ * Creates a FootnoteBlock.
+ * @param {number|{ number?: number, title?: string, url?: string }} number
+ * @param {string} [title='']
+ * @param {string} [url='']
+ * @returns {FootnoteBlock}
+ */
+export function createFootnoteBlock(number, title = '', url = '') {
+  if (number && typeof number === 'object') {
+    return {
+      type: 'footnote',
+      number: Math.max(1, Math.round(Number(number.number) || 1)),
+      title: String(number.title || '').trim(),
+      url: String(number.url || '').trim()
+    };
+  }
+  return {
+    type: 'footnote',
+    number: Math.max(1, Math.round(Number(number) || 1)),
+    title: String(title || '').trim(),
+    url: String(url || '').trim()
+  };
+}
+
+/**
+ * Creates an ArtifactBlock placeholder.
+ * @param {string|{ title?: string, url?: string }} [title='']
+ * @param {string} [url='']
+ * @returns {ArtifactBlock}
+ */
+export function createArtifactBlock(title = '', url = '') {
+  if (title && typeof title === 'object') {
+    return {
+      type: 'artifact',
+      title: String(title.title || '').trim(),
+      url: String(title.url || '').trim()
+    };
+  }
+  return {
+    type: 'artifact',
+    title: String(title || '').trim(),
+    url: String(url || '').trim()
+  };
+}
+
+/**
+ * Creates a MathBlock.
+ * @param {string|{ tex?: string, display?: boolean }} tex
+ * @param {boolean} [display=true]
+ * @returns {MathBlock}
+ */
+export function createMathBlock(tex, display = true) {
+  if (tex && typeof tex === 'object') {
+    return {
+      type: 'math',
+      tex: String(tex.tex || '').trim(),
+      display: tex.display !== false
+    };
+  }
+  return {
+    type: 'math',
+    tex: String(tex || '').trim(),
+    display: Boolean(display)
   };
 }
 

@@ -11,6 +11,7 @@
  */
 
 import { resolveExportMeta } from './types.js';
+import { escapeMarkdownCell, matrixToMarkdown } from './table-matrix.js';
 
 /**
  * Escapes table cell contents for Markdown compatibility.
@@ -19,11 +20,35 @@ import { resolveExportMeta } from './types.js';
  * @returns {string}
  */
 export function escapeTableCell(text) {
-  if (text === null || text === undefined) return '';
-  return String(text)
-    .replace(/\r\n|\r|\n/g, '<br>')
-    .replace(/\|/g, '\\|')
-    .trim();
+  return escapeMarkdownCell(text);
+}
+
+/**
+ * Recursively formats list items (flat strings or nested item objects) into Markdown.
+ * @param {Array<import('./types.js').ListItem>} items
+ * @param {boolean} ordered
+ * @param {number} [indent=0]
+ * @returns {string[]}
+ */
+function formatListItems(items, ordered, indent = 0) {
+  const lines = [];
+  const pad = '  '.repeat(indent);
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const prefix = ordered ? `${idx + 1}.` : '-';
+    if (typeof item === 'string' || typeof item === 'number') {
+      lines.push(`${pad}${prefix} ${String(item).trim()}`);
+    } else if (item && typeof item === 'object') {
+      const text = String(item.text || '').trim();
+      lines.push(text ? `${pad}${prefix} ${text}` : `${pad}${prefix}`);
+      const subItems = Array.isArray(item.items) ? item.items : (Array.isArray(item.children) ? item.children : []);
+      if (subItems.length > 0) {
+        const subOrdered = item.ordered !== undefined ? Boolean(item.ordered) : ordered;
+        lines.push(...formatListItems(subItems, subOrdered, indent + 1));
+      }
+    }
+  }
+  return lines;
 }
 
 /**
@@ -67,54 +92,14 @@ export function formatBlockToMarkdown(block) {
     }
 
     case 'table': {
-      const headers = Array.isArray(block.headers) ? block.headers : [];
-      const rows = Array.isArray(block.rows) ? block.rows : [];
-      if (headers.length === 0 && rows.length === 0) return '';
-
-      // Determine total columns
-      const colCount = Math.max(
-        headers.length,
-        ...rows.map(r => (Array.isArray(r) ? r.length : 0)),
-        1
-      );
-
-      // Normalize headers
-      const normHeaders = [];
-      for (let c = 0; c < colCount; c++) {
-        normHeaders.push(escapeTableCell(headers[c] || `Column ${c + 1}`));
-      }
-
-      const out = [];
-      if (block.caption) {
-        out.push(`*Table: ${escapeTableCell(block.caption)}*\n`);
-      }
-
-      // Header row
-      out.push(`| ${normHeaders.join(' | ')} |`);
-      // Separator row
-      out.push(`| ${normHeaders.map(() => '---').join(' | ')} |`);
-
-      // Data rows
-      for (const row of rows) {
-        const rowCells = [];
-        for (let c = 0; c < colCount; c++) {
-          rowCells.push(escapeTableCell(Array.isArray(row) ? row[c] : ''));
-        }
-        out.push(`| ${rowCells.join(' | ')} |`);
-      }
-
-      return `${out.join('\n')}\n\n`;
+      return matrixToMarkdown(block);
     }
 
     case 'list': {
       const items = Array.isArray(block.items) ? block.items : [];
       if (items.length === 0) return '';
-      const isOrdered = Boolean(block.ordered);
-      const lines = items.map((item, idx) => {
-        const prefix = isOrdered ? `${idx + 1}.` : '-';
-        return `${prefix} ${String(item || '').trim()}`;
-      });
-      return `${lines.join('\n')}\n\n`;
+      const lines = formatListItems(items, Boolean(block.ordered), 0);
+      return lines.length > 0 ? `${lines.join('\n')}\n\n` : '';
     }
 
     case 'blockquote': {
@@ -132,6 +117,53 @@ export function formatBlockToMarkdown(block) {
         res += `> *Extracted Content:*\n${quoteLines.join('\n')}\n`;
       }
       return `${res}\n`;
+    }
+
+    case 'image': {
+      const alt = String(block.alt || '').trim();
+      const src = String(block.src || '').trim();
+      if (!src) return alt ? `*[Image: ${alt}]*\n\n` : '';
+      return `![${alt}](${src})\n\n`;
+    }
+
+    case 'math': {
+      const tex = String(block.tex || '').trim();
+      if (!tex) return '';
+      if (block.display === false) {
+        return `$${tex}$\n\n`;
+      }
+      return `$$\n${tex}\n$$\n\n`;
+    }
+
+    case 'footnote': {
+      const num = Math.max(1, Math.round(Number(block.number) || 1));
+      const title = String(block.title || '').trim();
+      const url = String(block.url || '').trim();
+      if (title && url) {
+        return `[^${num}]: [${title}](${url})\n\n`;
+      }
+      if (url) {
+        return `[^${num}]: ${url}\n\n`;
+      }
+      if (title) {
+        return `[^${num}]: ${title}\n\n`;
+      }
+      return '';
+    }
+
+    case 'artifact': {
+      const title = String(block.title || '').trim();
+      const url = String(block.url || '').trim();
+      if (title && url) {
+        return `> Artifact: ${title} (${url})\n\n`;
+      }
+      if (title) {
+        return `> Artifact: ${title}\n\n`;
+      }
+      if (url) {
+        return `> Artifact: ${url}\n\n`;
+      }
+      return `> Artifact (details unavailable)\n\n`;
     }
 
     case 'unknown': {

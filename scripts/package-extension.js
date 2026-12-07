@@ -25,16 +25,25 @@ if (!fs.existsSync(distDir)) {
 // Essential production files, read from the manifest so a newly declared script can never be left out
 // (config/*.json is inlined into content-script.js by the build, so it is not needed at runtime)
 const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
+function expandResourcePattern(relPattern) {
+  if (!relPattern.endsWith('/*')) return [relPattern];
+  const dirRel = relPattern.slice(0, -2);
+  const dirAbs = path.join(rootDir, dirRel);
+  if (!fs.existsSync(dirAbs)) return [relPattern];
+  return fs.readdirSync(dirAbs, { withFileTypes: true })
+    .filter(ent => ent.isFile())
+    .map(ent => path.posix.join(dirRel, ent.name))
+    .sort();
+}
+
 const filesToInclude = [...new Set([
   'manifest.json',
   manifest.background.service_worker,
   ...manifest.content_scripts.flatMap(cs => cs.js || []),
   ...Object.values(manifest.icons),
   ...Object.values(manifest.action?.default_icon || {}),
-  ...(manifest.web_accessible_resources || []).flatMap(w => w.resources),
-  ...(manifest.side_panel ? [manifest.side_panel.default_path, path.posix.join(path.posix.dirname(manifest.side_panel.default_path), 'sidepanel.js')] : []),
-  'export/export.html',
-  'export/export.js'
+  ...(manifest.web_accessible_resources || []).flatMap(w => (w.resources || []).flatMap(expandResourcePattern)),
+  ...(manifest.side_panel ? [manifest.side_panel.default_path, path.posix.join(path.posix.dirname(manifest.side_panel.default_path), 'sidepanel.js')] : [])
 ])];
 
 // Verify all files exist

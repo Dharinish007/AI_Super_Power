@@ -25,6 +25,7 @@ import { PreSendEstimator } from '../../features/pre-send/pre-send.js';
 import { addSample, downsampleHistory } from '../../features/history/history.js';
 import { ExportDialog } from './export-dialog.js';
 import { ClaudeMessageParser } from '../../providers/claude/claude-message-parser.js';
+import { DOMBlockParser } from '../../providers/claude/dom-block-parser.js';
 
 const DEFAULT_POS = { context: { side: 'right', dx: 16, yFromBottom: 96 }, capsule: { side: 'right', dx: 16, yFromBottom: 52 } };
 const WIDGET_CSS = `
@@ -193,6 +194,18 @@ export class Widgets {
         } else if (typeof document !== 'undefined') {
           exportData = ClaudeMessageParser.parseFromDom(document);
         }
+      } else if ((this.adapter.provider === 'ChatGPT' || this.adapter.provider === 'Gemini') && typeof document !== 'undefined') {
+        const isApiSource = this.vm?.source === 'Full conversation (API)' || this.vm?.source === 'authoritative' || this.vm?.source === 'api';
+        const domExport = DOMBlockParser.parseConversationDom(document, {
+          provider: this.adapter.provider,
+          model: this.vm?.model || 'Unknown',
+          title: document.title || `${this.adapter.provider} Conversation`,
+          source: isApiSource ? 'api' : 'dom',
+          isPartial: Boolean(this.vm?.isLowerBound)
+        });
+        if (domExport.messages.length > 0) {
+          exportData = domExport;
+        }
       }
       if (!exportData) {
         const rawMsgs = Array.isArray(this.vm?.messages) ? this.vm.messages : [];
@@ -215,6 +228,9 @@ export class Widgets {
       if (exportData && !exportData.evidenceType) {
         exportData.evidenceType = this.vm?.usageEvidenceType || 'OBSERVED';
       }
+      if (exportData && !exportData.selectorHealth && this.vm?.selectorHealth) {
+        exportData.selectorHealth = this.vm.selectorHealth;
+      }
       const dialog = new ExportDialog({
         data: exportData,
         defaultFormat: this.settings?.export?.defaultFormat || 'markdown'
@@ -227,7 +243,12 @@ export class Widgets {
 
   _syncComposerTheme(anchor, input) {
     if (!this.glance?.host || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return;
+    const ancestorCandidates = [];
+    for (let el = anchor?.parentElement; el && el !== document.documentElement; el = el.parentElement) {
+      ancestorCandidates.push(el);
+    }
     const bgCandidates = [
+      ...ancestorCandidates,
       document.querySelector?.('main'),
       document.querySelector?.('[role="main"]'),
       document.body,
@@ -243,20 +264,23 @@ export class Widgets {
       document.body
     ].filter(Boolean);
 
-    const isOpaqueBg = (raw) => {
-      if (!raw || raw === 'transparent' || raw === 'rgba(0, 0, 0, 0)') return false;
+    const toOpaqueBg = (raw) => {
+      if (!raw || raw === 'transparent' || raw === 'rgba(0, 0, 0, 0)') return null;
       const rgba = String(raw).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-      if (rgba) return rgba[4] === undefined || Number(rgba[4]) > 0.15;
-      if (/\/\s*0(?:\.0+)?\s*\)/.test(String(raw))) return false;
-      return true;
+      if (rgba) {
+        if (rgba[4] !== undefined && Number(rgba[4]) <= 0.15) return null;
+        return `rgb(${rgba[1]}, ${rgba[2]}, ${rgba[3]})`;
+      }
+      if (/\/\s*0(?:\.0+)?\s*\)/.test(String(raw))) return null;
+      return String(raw);
     };
 
     let bg = null;
     for (const el of bgCandidates) {
       try {
-        const rawBg = window.getComputedStyle(el)?.backgroundColor;
-        if (isOpaqueBg(rawBg)) {
-          bg = rawBg;
+        const opaqueBg = toOpaqueBg(window.getComputedStyle(el)?.backgroundColor);
+        if (opaqueBg) {
+          bg = opaqueBg;
           break;
         }
       } catch (_) {}
@@ -516,6 +540,13 @@ export class Widgets {
     if (this.glance.host) {
       this.glance.host.classList.toggle('light', !dark);
       this.glance.host.classList.toggle('dark', dark);
+    }
+
+    const now = Date.now();
+    if (now - (this._lastThemeSyncAt || 0) >= 2000) {
+      this._lastThemeSyncAt = now;
+      const input = this.adapter?.findInput?.(document) || null;
+      this._syncComposerTheme(this.glance.host, input);
     }
 
     const glanceDisplay = s.widgets.context.enabled && this.loaded && this._routeVisible ? '' : 'none';

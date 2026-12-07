@@ -2167,7 +2167,7 @@ function analyzeContext(input = {}) {
  *
  * @typedef {'user'|'assistant'|'system'|'tool'} MessageRole
  *
- * @typedef {'paragraph'|'heading'|'code'|'table'|'list'|'blockquote'|'attachment'|'unknown'} BlockType
+ * @typedef {'paragraph'|'heading'|'code'|'table'|'list'|'blockquote'|'attachment'|'image'|'footnote'|'artifact'|'math'|'unknown'} BlockType
  *
  * @typedef {Object} ParagraphBlock
  * @property {'paragraph'} type
@@ -2184,16 +2184,38 @@ function analyzeContext(input = {}) {
  * @property {string} [language]
  * @property {string} [filename]
  *
+ * @typedef {Object} TableCell
+ * @property {string} text
+ * @property {number} [rowSpan]
+ * @property {number} [colSpan]
+ *
+ * @typedef {Object} TableMatrix
+ * @property {string[]} headers
+ * @property {string[][]} [headerRows]
+ * @property {string[][]} rows
+ * @property {number} colCount
+ * @property {string|null} [caption]
+ *
  * @typedef {Object} TableBlock
  * @property {'table'} type
  * @property {string[]} headers
  * @property {string[][]} rows
+ * @property {Array<Array<string|TableCell>>} [headerRows]
+ * @property {Array<Array<string|TableCell>>} [rawRows]
+ * @property {TableMatrix} [matrix]
  * @property {string} [caption]
+ *
+ * @typedef {Object} NestedListItem
+ * @property {string} text
+ * @property {boolean} [ordered]
+ * @property {ListItem[]} [items]
+ *
+ * @typedef {string|NestedListItem} ListItem
  *
  * @typedef {Object} ListBlock
  * @property {'list'} type
  * @property {boolean} ordered
- * @property {string[]} items
+ * @property {ListItem[]} items
  *
  * @typedef {Object} BlockquoteBlock
  * @property {'blockquote'} type
@@ -2206,13 +2228,34 @@ function analyzeContext(input = {}) {
  * @property {string} [extractedText]
  * @property {boolean} [hasUnknownContent]
  *
+ * @typedef {Object} ImageBlock
+ * @property {'image'} type
+ * @property {string} alt
+ * @property {string} src
+ *
+ * @typedef {Object} FootnoteBlock
+ * @property {'footnote'} type
+ * @property {number} number
+ * @property {string} title
+ * @property {string} url
+ *
+ * @typedef {Object} ArtifactBlock
+ * @property {'artifact'} type
+ * @property {string} title
+ * @property {string} url
+ *
+ * @typedef {Object} MathBlock
+ * @property {'math'} type
+ * @property {string} tex
+ * @property {boolean} [display]
+ *
  * @typedef {Object} UnknownBlock
  * @property {'unknown'} type
  * @property {string} [rawType]
  * @property {string} summary
  * @property {string} [rawSnippet]
  *
- * @typedef {ParagraphBlock|HeadingBlock|CodeBlock|TableBlock|ListBlock|BlockquoteBlock|AttachmentBlock|UnknownBlock} Block
+ * @typedef {ParagraphBlock|HeadingBlock|CodeBlock|TableBlock|ListBlock|BlockquoteBlock|AttachmentBlock|ImageBlock|FootnoteBlock|ArtifactBlock|MathBlock|UnknownBlock} Block
  *
  * @typedef {Object} Message
  * @property {string} id
@@ -2276,37 +2319,109 @@ function createCodeBlock(code, language = '', filename = '') {
 }
 
 /**
+ * Normalizes a table cell value or cell object to plain text.
+ * @param {string|number|TableCell|null|undefined} cell
+ * @returns {string}
+ */
+function cellToText(cell) {
+  if (cell && typeof cell === 'object') {
+    return String(cell.text ?? cell.value ?? '').trim();
+  }
+  return String(cell ?? '').trim();
+}
+
+/**
+ * Checks whether any row contains span-aware cell objects.
+ * @param {Array<Array<unknown>>} rows
+ * @returns {boolean}
+ */
+function hasSpanCells(rows) {
+  return Array.isArray(rows) && rows.some(
+    row => Array.isArray(row) && row.some(c => c && typeof c === 'object')
+  );
+}
+
+/**
  * Creates a TableBlock.
- * @param {string[]} headers
- * @param {string[][]} rows
+ * @param {Array<string|TableCell>} headers
+ * @param {Array<Array<string|TableCell>>} rows
  * @param {string} [caption]
+ * @param {Object} [options]
+ * @param {Array<Array<string|TableCell>>} [options.headerRows]
+ * @param {Array<Array<string|TableCell>>} [options.rawRows]
+ * @param {TableMatrix} [options.matrix]
  * @returns {TableBlock}
  */
-function createTableBlock(headers = [], rows = [], caption = '') {
-  const normHeaders = Array.isArray(headers) ? headers.map(h => String(h || '').trim()) : [];
+function createTableBlock(headers = [], rows = [], caption = '', options = {}) {
+  const normHeaders = Array.isArray(headers) ? headers.map(cellToText) : [];
   const normRows = Array.isArray(rows)
-    ? rows.map(r => (Array.isArray(r) ? r.map(c => String(c || '').trim()) : []))
+    ? rows.map(r => (Array.isArray(r) ? r.map(cellToText) : []))
     : [];
-  return {
+  const block = {
     type: 'table',
     headers: normHeaders,
     rows: normRows,
     caption: caption ? String(caption).trim() : undefined
   };
+
+  if (Array.isArray(options?.headerRows)) {
+    block.headerRows = options.headerRows;
+  } else if (Array.isArray(headers) && headers.some(h => h && typeof h === 'object')) {
+    block.headerRows = [headers];
+  }
+
+  if (Array.isArray(options?.rawRows)) {
+    block.rawRows = options.rawRows;
+  } else if (hasSpanCells(rows)) {
+    block.rawRows = rows;
+  }
+
+  if (options?.matrix && typeof options.matrix === 'object') {
+    block.matrix = options.matrix;
+  }
+
+  return block;
+}
+
+/**
+ * Recursively normalizes list items (strings or nested item objects).
+ * @param {Array<ListItem>} items
+ * @returns {ListItem[]}
+ */
+function normalizeListItems(items) {
+  if (!Array.isArray(items)) return [];
+  const out = [];
+  for (const item of items) {
+    if (typeof item === 'string' || typeof item === 'number') {
+      out.push(String(item).trim());
+    } else if (item && typeof item === 'object') {
+      const subItems = normalizeListItems(item.items || item.children);
+      const normalized = {
+        text: String(item.text || '').trim()
+      };
+      if (item.ordered !== undefined) {
+        normalized.ordered = Boolean(item.ordered);
+      }
+      if (subItems.length > 0) {
+        normalized.items = subItems;
+      }
+      out.push(normalized);
+    }
+  }
+  return out;
 }
 
 /**
  * Creates a ListBlock.
- * @param {string[]} items
+ * @param {ListItem[]} items
  * @param {boolean} [ordered=false]
  * @returns {ListBlock}
  */
 function createListBlock(items = [], ordered = false) {
-  const normItems = Array.isArray(items) ? items.map(i => String(i || '').trim()) : [];
   return {
     type: 'list',
     ordered: Boolean(ordered),
-    items: normItems
+    items: normalizeListItems(items)
   };
 }
 
@@ -2337,6 +2452,93 @@ function createAttachmentBlock(name, extractedText = '', mimeType = '', hasUnkno
     mimeType: mimeType ? String(mimeType) : undefined,
     extractedText: extractedText ? String(extractedText) : undefined,
     hasUnknownContent: Boolean(hasUnknownContent)
+  };
+}
+
+/**
+ * Creates an ImageBlock.
+ * @param {string|{ src?: string, alt?: string }} src
+ * @param {string} [alt='']
+ * @returns {ImageBlock}
+ */
+function createImageBlock(src, alt = '') {
+  if (src && typeof src === 'object') {
+    return {
+      type: 'image',
+      alt: String(src.alt || '').trim(),
+      src: String(src.src || '').trim()
+    };
+  }
+  return {
+    type: 'image',
+    alt: String(alt || '').trim(),
+    src: String(src || '').trim()
+  };
+}
+
+/**
+ * Creates a FootnoteBlock.
+ * @param {number|{ number?: number, title?: string, url?: string }} number
+ * @param {string} [title='']
+ * @param {string} [url='']
+ * @returns {FootnoteBlock}
+ */
+function createFootnoteBlock(number, title = '', url = '') {
+  if (number && typeof number === 'object') {
+    return {
+      type: 'footnote',
+      number: Math.max(1, Math.round(Number(number.number) || 1)),
+      title: String(number.title || '').trim(),
+      url: String(number.url || '').trim()
+    };
+  }
+  return {
+    type: 'footnote',
+    number: Math.max(1, Math.round(Number(number) || 1)),
+    title: String(title || '').trim(),
+    url: String(url || '').trim()
+  };
+}
+
+/**
+ * Creates an ArtifactBlock placeholder.
+ * @param {string|{ title?: string, url?: string }} [title='']
+ * @param {string} [url='']
+ * @returns {ArtifactBlock}
+ */
+function createArtifactBlock(title = '', url = '') {
+  if (title && typeof title === 'object') {
+    return {
+      type: 'artifact',
+      title: String(title.title || '').trim(),
+      url: String(title.url || '').trim()
+    };
+  }
+  return {
+    type: 'artifact',
+    title: String(title || '').trim(),
+    url: String(url || '').trim()
+  };
+}
+
+/**
+ * Creates a MathBlock.
+ * @param {string|{ tex?: string, display?: boolean }} tex
+ * @param {boolean} [display=true]
+ * @returns {MathBlock}
+ */
+function createMathBlock(tex, display = true) {
+  if (tex && typeof tex === 'object') {
+    return {
+      type: 'math',
+      tex: String(tex.tex || '').trim(),
+      display: tex.display !== false
+    };
+  }
+  return {
+    type: 'math',
+    tex: String(tex || '').trim(),
+    display: Boolean(display)
   };
 }
 
@@ -2490,6 +2692,404 @@ function summarizeExportData(data) {
 }
 
 
+  // --- src/engine/export/filename.js ---
+  /**
+ * Context Monitor - Export Filename Sanitizer
+ *
+ * Formats safe, deterministic export filenames:
+ * `{provider}_{title-slug}_{YYYY-MM-DD_HHmm}.{ext}`
+ *
+ * Rules:
+ * - Strip forbidden filesystem characters: <>:"/\|?* (and control chars)
+ * - Collapse whitespace to hyphens
+ * - Lowercase slug
+ * - Cap total filename length at 80 characters
+ * - 100% pure, headless, DOM-free
+ */
+
+const FORBIDDEN_CHARS_RE = /[<>:"/\\|?*]/g;
+
+/**
+ * Strips ASCII control characters (0x00-0x1F) without triggering no-control-regex.
+ * @param {string} str
+ * @returns {string}
+ */
+function stripControlChars(str) {
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) >= 32) {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+/**
+ * Sanitizes a string into a lowercase hyphenated slug.
+ * @param {string} value
+ * @param {string} [fallback='export']
+ * @returns {string}
+ */
+function sanitizeFilenameSlug(value, fallback = 'export') {
+  if (!value || typeof value !== 'string') return fallback;
+
+  const cleaned = stripControlChars(value)
+    .replace(FORBIDDEN_CHARS_RE, '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
+  return cleaned || fallback;
+}
+
+/**
+ * Formats a timestamp into `YYYY-MM-DD_HHmm` (UTC).
+ * @param {number|Date|string} [exportedAt]
+ * @returns {string}
+ */
+function formatTimestamp(exportedAt) {
+  let date = exportedAt instanceof Date ? exportedAt : new Date(exportedAt ?? Date.now());
+  if (!Number.isFinite(date.getTime())) {
+    date = new Date();
+  }
+  const yyyy = date.getUTCFullYear();
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  const hh = String(date.getUTCHours()).padStart(2, '0');
+  const min = String(date.getUTCMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}_${hh}${min}`;
+}
+
+/**
+ * Formats an export filename capped at 80 characters.
+ *
+ * @param {Object} [options]
+ * @param {string} [options.provider='chat']
+ * @param {string} [options.title='export']
+ * @param {number|Date|string} [options.exportedAt]
+ * @param {string} [options.ext='md']
+ * @returns {string}
+ */
+function formatExportFilename({
+  provider = 'chat',
+  title = 'export',
+  exportedAt = Date.now(),
+  ext = 'md'
+} = {}) {
+  const MAX_LEN = 80;
+  const cleanProvider = sanitizeFilenameSlug(provider, 'chat');
+  const cleanExt = stripControlChars(String(ext || 'md'))
+    .replace(/^\.+/, '')
+    .replace(FORBIDDEN_CHARS_RE, '')
+    .replace(/\s+/g, '')
+    .toLowerCase() || 'md';
+  const timestamp = formatTimestamp(exportedAt);
+  const suffix = `_${timestamp}.${cleanExt}`;
+  const prefix = `${cleanProvider}_`;
+
+  let slug = sanitizeFilenameSlug(title, 'export');
+  const maxSlugLen = Math.max(1, MAX_LEN - prefix.length - suffix.length);
+
+  if (slug.length > maxSlugLen) {
+    slug = slug.slice(0, maxSlugLen).replace(/-+$/g, '') || 'export'.slice(0, maxSlugLen);
+  }
+
+  let filename = `${prefix}${slug}${suffix}`;
+  if (filename.length > MAX_LEN) {
+    const allowedPrefixLen = Math.max(1, MAX_LEN - suffix.length);
+    filename = `${prefix}${slug}`.slice(0, allowedPrefixLen).replace(/[-_]+$/g, '') + suffix;
+  }
+
+  return filename;
+}
+
+
+  // --- src/engine/export/table-matrix.js ---
+  /**
+ * Context Monitor - Table Matrix Engine
+ *
+ * Pure, headless 2D grid builder for HTML/API tables with rowSpan and colSpan.
+ * - Expands rowSpan and colSpan into a rectangular 2D matrix, repeating spanned values.
+ * - Flattens multi-row headers as "Group - Column" (deduplicating row-spanned labels).
+ * - Exports both GitHub Flavored Markdown pipe tables and RFC 4180 CSV from the same matrix.
+ * - 100% DOM-free.
+ */
+
+/**
+ * Escapes table cell contents for Markdown pipe-table compatibility.
+ * Replaces newlines with <br> and escapes pipe characters.
+ * @param {*} text
+ * @returns {string}
+ */
+function escapeMarkdownCell(text) {
+  if (text === null || text === undefined) return '';
+  return String(text)
+    .replace(/\r\n|\r|\n/g, '<br>')
+    .replace(/\|/g, '\\|')
+    .trim();
+}
+
+/**
+ * Escapes a cell value for RFC 4180 CSV output.
+ * @param {*} value
+ * @returns {string}
+ */
+function escapeCsvCell(value) {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+/**
+ * Normalizes a raw cell into { text, rowSpan, colSpan }.
+ * @param {*} cell
+ * @returns {{ text: string, rowSpan: number, colSpan: number }}
+ */
+function normalizeCell(cell) {
+  if (cell && typeof cell === 'object') {
+    const rawText = cell.text ?? cell.value ?? '';
+    const rowSpan = Math.max(1, parseInt(cell.rowSpan, 10) || 1);
+    const colSpan = Math.max(1, parseInt(cell.colSpan, 10) || 1);
+    return {
+      text: rawText === null || rawText === undefined ? '' : String(rawText).trim(),
+      rowSpan,
+      colSpan
+    };
+  }
+  return {
+    text: cell === null || cell === undefined ? '' : String(cell).trim(),
+    rowSpan: 1,
+    colSpan: 1
+  };
+}
+
+/**
+ * Expands raw rows (with optional rowSpan/colSpan cells) into a rectangular 2D string grid.
+ * Spanned values are repeated into every covered position.
+ *
+ * @param {Array<Array<*>>} rawRows
+ * @returns {{ grid: string[][], colCount: number }}
+ */
+function expandRowsToGrid(rawRows) {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) {
+    return { grid: [], colCount: 0 };
+  }
+
+  const grid = [];
+  const occupied = [];
+  let maxCols = 0;
+
+  for (let r = 0; r < rawRows.length; r++) {
+    const row = Array.isArray(rawRows[r]) ? rawRows[r] : [];
+    if (!grid[r]) grid[r] = [];
+    if (!occupied[r]) occupied[r] = [];
+
+    let col = 0;
+    for (let i = 0; i < row.length; i++) {
+      while (occupied[r][col]) {
+        col++;
+      }
+
+      const cell = normalizeCell(row[i]);
+      for (let dr = 0; dr < cell.rowSpan; dr++) {
+        const targetRow = r + dr;
+        if (!grid[targetRow]) grid[targetRow] = [];
+        if (!occupied[targetRow]) occupied[targetRow] = [];
+
+        for (let dc = 0; dc < cell.colSpan; dc++) {
+          const targetCol = col + dc;
+          grid[targetRow][targetCol] = cell.text;
+          occupied[targetRow][targetCol] = true;
+          if (targetCol + 1 > maxCols) {
+            maxCols = targetCol + 1;
+          }
+        }
+      }
+
+      col += cell.colSpan;
+    }
+
+    if (grid[r].length > maxCols) {
+      maxCols = grid[r].length;
+    }
+  }
+
+  const normalized = grid.map((row) => {
+    const padded = [];
+    for (let c = 0; c < maxCols; c++) {
+      padded.push(row[c] !== undefined ? row[c] : '');
+    }
+    return padded;
+  });
+
+  return { grid: normalized, colCount: maxCols };
+}
+
+/**
+ * Flattens one or more header rows into single column labels ("Group - Column").
+ * Consecutive duplicate labels (e.g. from rowSpan) are collapsed.
+ *
+ * @param {string[][]} headerGrid
+ * @param {number} colCount
+ * @returns {string[]}
+ */
+function flattenHeaderRows(headerGrid, colCount) {
+  const count = Math.max(colCount, 1);
+  const headers = [];
+
+  for (let c = 0; c < count; c++) {
+    const parts = [];
+    for (let r = 0; r < headerGrid.length; r++) {
+      const val = String(headerGrid[r]?.[c] ?? '').trim();
+      if (!val) continue;
+      if (parts.length === 0 || parts[parts.length - 1] !== val) {
+        parts.push(val);
+      }
+    }
+    headers.push(parts.length > 0 ? parts.join(' - ') : `Column ${c + 1}`);
+  }
+
+  return headers;
+}
+
+/**
+ * Builds a normalized 2D table matrix from a TableBlock or raw table input.
+ *
+ * @param {import('./types.js').TableBlock|import('./types.js').TableMatrix} table
+ * @returns {import('./types.js').TableMatrix}
+ */
+function buildTableMatrix(table) {
+  if (!table || typeof table !== 'object') {
+    return { headers: [], headerRows: [], rows: [], colCount: 0, caption: null };
+  }
+
+  // If prebuilt matrix is already attached, normalize its shape
+  if (table.matrix && Array.isArray(table.matrix.headers) && Array.isArray(table.matrix.rows)) {
+    const colCount = Math.max(
+      table.matrix.headers.length,
+      ...table.matrix.rows.map(r => (Array.isArray(r) ? r.length : 0)),
+      table.matrix.colCount || 0
+    );
+    if (colCount === 0) {
+      return { headers: [], headerRows: [], rows: [], colCount: 0, caption: table.caption || null };
+    }
+    const headers = [];
+    for (let c = 0; c < colCount; c++) {
+      const h = table.matrix.headers[c];
+      headers.push(h !== undefined && h !== null && String(h).trim() !== '' ? String(h).trim() : `Column ${c + 1}`);
+    }
+    const rows = table.matrix.rows.map((r) => {
+      const padded = [];
+      for (let c = 0; c < colCount; c++) {
+        const val = Array.isArray(r) ? r[c] : '';
+        padded.push(val !== undefined && val !== null ? String(val).trim() : '');
+      }
+      return padded;
+    });
+    return {
+      headers,
+      headerRows: Array.isArray(table.matrix.headerRows) ? table.matrix.headerRows : [headers],
+      rows,
+      colCount,
+      caption: table.caption || table.matrix.caption || null
+    };
+  }
+
+  const rawHeaderRows = Array.isArray(table.headerRows) && table.headerRows.length > 0
+    ? table.headerRows
+    : (Array.isArray(table.headers) && table.headers.length > 0 ? [table.headers] : []);
+  const rawBodyRows = Array.isArray(table.rawRows) && table.rawRows.length > 0
+    ? table.rawRows
+    : (Array.isArray(table.rows) ? table.rows : []);
+
+  if (rawHeaderRows.length === 0 && rawBodyRows.length === 0) {
+    return { headers: [], headerRows: [], rows: [], colCount: 0, caption: table.caption || null };
+  }
+
+  const expandedHeaders = expandRowsToGrid(rawHeaderRows);
+  const expandedBody = expandRowsToGrid(rawBodyRows);
+  const colCount = Math.max(expandedHeaders.colCount, expandedBody.colCount, 1);
+
+  const paddedHeaderGrid = expandedHeaders.grid.map((row) => {
+    const out = row.slice();
+    while (out.length < colCount) out.push('');
+    return out;
+  });
+
+  const paddedBodyGrid = expandedBody.grid.map((row) => {
+    const out = row.slice();
+    while (out.length < colCount) out.push('');
+    return out;
+  });
+
+  const headers = flattenHeaderRows(paddedHeaderGrid, colCount);
+
+  return {
+    headers,
+    headerRows: paddedHeaderGrid,
+    rows: paddedBodyGrid,
+    colCount,
+    caption: table.caption || null
+  };
+}
+
+/**
+ * Renders a TableBlock or TableMatrix as a GitHub Flavored Markdown pipe table.
+ * @param {import('./types.js').TableBlock|import('./types.js').TableMatrix} table
+ * @returns {string}
+ */
+function matrixToMarkdown(table) {
+  const matrix = buildTableMatrix(table);
+  if (matrix.headers.length === 0 && matrix.rows.length === 0) {
+    return '';
+  }
+
+  const normHeaders = matrix.headers.map(h => escapeMarkdownCell(h));
+  const out = [];
+
+  if (matrix.caption) {
+    out.push(`*Table: ${escapeMarkdownCell(matrix.caption)}*\n`);
+  }
+
+  out.push(`| ${normHeaders.join(' | ')} |`);
+  out.push(`| ${normHeaders.map(() => '---').join(' | ')} |`);
+
+  for (const row of matrix.rows) {
+    const cells = row.map(c => escapeMarkdownCell(c));
+    out.push(`| ${cells.join(' | ')} |`);
+  }
+
+  return `${out.join('\n')}\n\n`;
+}
+
+/**
+ * Renders a TableBlock or TableMatrix as RFC 4180 CSV.
+ * @param {import('./types.js').TableBlock|import('./types.js').TableMatrix} table
+ * @param {Object} [options]
+ * @param {string} [options.lineEnding='\n']
+ * @returns {string}
+ */
+function matrixToCsv(table, options = {}) {
+  const matrix = buildTableMatrix(table);
+  if (matrix.headers.length === 0 && matrix.rows.length === 0) {
+    return '';
+  }
+
+  const eol = options.lineEnding || '\n';
+  const lines = [
+    matrix.headers.map(h => escapeCsvCell(h)).join(','),
+    ...matrix.rows.map(row => row.map(c => escapeCsvCell(c)).join(','))
+  ];
+
+  return lines.join(eol);
+}
+
+
   // --- src/engine/export/markdown-exporter.js ---
   /**
  * Context Monitor - Markdown Exporter
@@ -2505,6 +3105,7 @@ function summarizeExportData(data) {
 
 
 
+
 /**
  * Escapes table cell contents for Markdown compatibility.
  * Replaces newlines with <br> and escapes pipe characters.
@@ -2512,11 +3113,35 @@ function summarizeExportData(data) {
  * @returns {string}
  */
 function escapeTableCell(text) {
-  if (text === null || text === undefined) return '';
-  return String(text)
-    .replace(/\r\n|\r|\n/g, '<br>')
-    .replace(/\|/g, '\\|')
-    .trim();
+  return escapeMarkdownCell(text);
+}
+
+/**
+ * Recursively formats list items (flat strings or nested item objects) into Markdown.
+ * @param {Array<import('./types.js').ListItem>} items
+ * @param {boolean} ordered
+ * @param {number} [indent=0]
+ * @returns {string[]}
+ */
+function formatListItems(items, ordered, indent = 0) {
+  const lines = [];
+  const pad = '  '.repeat(indent);
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const prefix = ordered ? `${idx + 1}.` : '-';
+    if (typeof item === 'string' || typeof item === 'number') {
+      lines.push(`${pad}${prefix} ${String(item).trim()}`);
+    } else if (item && typeof item === 'object') {
+      const text = String(item.text || '').trim();
+      lines.push(text ? `${pad}${prefix} ${text}` : `${pad}${prefix}`);
+      const subItems = Array.isArray(item.items) ? item.items : (Array.isArray(item.children) ? item.children : []);
+      if (subItems.length > 0) {
+        const subOrdered = item.ordered !== undefined ? Boolean(item.ordered) : ordered;
+        lines.push(...formatListItems(subItems, subOrdered, indent + 1));
+      }
+    }
+  }
+  return lines;
 }
 
 /**
@@ -2560,54 +3185,14 @@ function formatBlockToMarkdown(block) {
     }
 
     case 'table': {
-      const headers = Array.isArray(block.headers) ? block.headers : [];
-      const rows = Array.isArray(block.rows) ? block.rows : [];
-      if (headers.length === 0 && rows.length === 0) return '';
-
-      // Determine total columns
-      const colCount = Math.max(
-        headers.length,
-        ...rows.map(r => (Array.isArray(r) ? r.length : 0)),
-        1
-      );
-
-      // Normalize headers
-      const normHeaders = [];
-      for (let c = 0; c < colCount; c++) {
-        normHeaders.push(escapeTableCell(headers[c] || `Column ${c + 1}`));
-      }
-
-      const out = [];
-      if (block.caption) {
-        out.push(`*Table: ${escapeTableCell(block.caption)}*\n`);
-      }
-
-      // Header row
-      out.push(`| ${normHeaders.join(' | ')} |`);
-      // Separator row
-      out.push(`| ${normHeaders.map(() => '---').join(' | ')} |`);
-
-      // Data rows
-      for (const row of rows) {
-        const rowCells = [];
-        for (let c = 0; c < colCount; c++) {
-          rowCells.push(escapeTableCell(Array.isArray(row) ? row[c] : ''));
-        }
-        out.push(`| ${rowCells.join(' | ')} |`);
-      }
-
-      return `${out.join('\n')}\n\n`;
+      return matrixToMarkdown(block);
     }
 
     case 'list': {
       const items = Array.isArray(block.items) ? block.items : [];
       if (items.length === 0) return '';
-      const isOrdered = Boolean(block.ordered);
-      const lines = items.map((item, idx) => {
-        const prefix = isOrdered ? `${idx + 1}.` : '-';
-        return `${prefix} ${String(item || '').trim()}`;
-      });
-      return `${lines.join('\n')}\n\n`;
+      const lines = formatListItems(items, Boolean(block.ordered), 0);
+      return lines.length > 0 ? `${lines.join('\n')}\n\n` : '';
     }
 
     case 'blockquote': {
@@ -2625,6 +3210,53 @@ function formatBlockToMarkdown(block) {
         res += `> *Extracted Content:*\n${quoteLines.join('\n')}\n`;
       }
       return `${res}\n`;
+    }
+
+    case 'image': {
+      const alt = String(block.alt || '').trim();
+      const src = String(block.src || '').trim();
+      if (!src) return alt ? `*[Image: ${alt}]*\n\n` : '';
+      return `![${alt}](${src})\n\n`;
+    }
+
+    case 'math': {
+      const tex = String(block.tex || '').trim();
+      if (!tex) return '';
+      if (block.display === false) {
+        return `$${tex}$\n\n`;
+      }
+      return `$$\n${tex}\n$$\n\n`;
+    }
+
+    case 'footnote': {
+      const num = Math.max(1, Math.round(Number(block.number) || 1));
+      const title = String(block.title || '').trim();
+      const url = String(block.url || '').trim();
+      if (title && url) {
+        return `[^${num}]: [${title}](${url})\n\n`;
+      }
+      if (url) {
+        return `[^${num}]: ${url}\n\n`;
+      }
+      if (title) {
+        return `[^${num}]: ${title}\n\n`;
+      }
+      return '';
+    }
+
+    case 'artifact': {
+      const title = String(block.title || '').trim();
+      const url = String(block.url || '').trim();
+      if (title && url) {
+        return `> Artifact: ${title} (${url})\n\n`;
+      }
+      if (title) {
+        return `> Artifact: ${title}\n\n`;
+      }
+      if (url) {
+        return `> Artifact: ${url}\n\n`;
+      }
+      return `> Artifact (details unavailable)\n\n`;
     }
 
     case 'unknown': {
@@ -2710,722 +3342,6 @@ function toMarkdown(data, options = {}) {
 }
 
 
-  // --- src/ui/shared/print-styles.js ---
-  /**
- * Context Monitor - Print & PDF Stylesheet
- *
- * Dedicated stylesheet for print preview and PDF export.
- * Invariants:
- * - Includes @page { margin: 15mm; }
- * - Uses break-inside: avoid / page-break-inside: avoid on code blocks, tables, message headers, and cards.
- * - Hides the on-screen print toolbar during printing.
- * - Preserves high-contrast readability in black-and-white and grayscale printing.
- */
-
-const PRINT_STYLES = `
-/* ==========================================================================
-   AI Context Monitor - Print & Screen Export Stylesheet
-   ========================================================================== */
-
-:root {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-  --color-bg: #f8fafc;
-  --color-card-bg: #ffffff;
-  --color-text: #1e293b;
-  --color-text-muted: #64748b;
-  --color-border: #e2e8f0;
-  --color-user-border: #3b82f6;
-  --color-assistant-border: #8b5cf6;
-  --color-code-bg: #f1f5f9;
-  --color-table-header-bg: #f8fafc;
-  --color-warning-bg: #fefce8;
-  --color-warning-border: #ca8a04;
-  --color-warning-text: #854d0e;
-}
-
-*, *::before, *::after {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  padding: 0;
-  font-family: var(--font-sans);
-  color: var(--color-text);
-  background-color: var(--color-bg);
-  line-height: 1.6;
-  -webkit-font-smoothing: antialiased;
-}
-
-/* --------------------------------------------------------------------------
-   On-Screen Toolbar (Hidden in Print)
-   -------------------------------------------------------------------------- */
-.print-toolbar {
-  position: sticky;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 1000;
-  background-color: #0f172a;
-  color: #f8fafc;
-  padding: 12px 24px;
-  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-}
-
-.toolbar-content {
-  max-width: 960px;
-  margin: 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.toolbar-title {
-  font-size: 15px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.toolbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.print-button {
-  background-color: #2563eb;
-  color: #ffffff;
-  border: none;
-  border-radius: 6px;
-  padding: 8px 16px;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  transition: background-color 0.15s ease-in-out;
-}
-
-.print-button:hover {
-  background-color: #1d4ed8;
-}
-
-.toolbar-tip {
-  max-width: 960px;
-  margin: 6px auto 0 auto;
-  font-size: 12px;
-  color: #94a3b8;
-}
-
-/* --------------------------------------------------------------------------
-   Document Container & Metadata Banner
-   -------------------------------------------------------------------------- */
-.document-container {
-  max-width: 860px;
-  margin: 24px auto 48px auto;
-  padding: 0 20px;
-}
-
-.export-header {
-  background-color: var(--color-card-bg);
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  padding: 24px;
-  margin-bottom: 24px;
-  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.05);
-}
-
-.export-title {
-  font-size: 24px;
-  font-weight: 700;
-  margin: 0 0 12px 0;
-  color: #0f172a;
-  line-height: 1.3;
-}
-
-.metadata-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid var(--color-border);
-  font-size: 13px;
-}
-
-.metadata-item {
-  display: flex;
-  flex-direction: column;
-}
-
-.metadata-label {
-  color: var(--color-text-muted);
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  margin-bottom: 2px;
-}
-
-.metadata-value {
-  font-weight: 500;
-  color: var(--color-text);
-}
-
-/* --------------------------------------------------------------------------
-   Messages & Content Blocks
-   -------------------------------------------------------------------------- */
-.message {
-  background-color: var(--color-card-bg);
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  padding: 20px 24px;
-  margin-bottom: 20px;
-  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.04);
-}
-
-.message.user {
-  border-left: 4px solid var(--color-user-border);
-}
-
-.message.assistant {
-  border-left: 4px solid var(--color-assistant-border);
-}
-
-.message-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 16px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--color-border);
-}
-
-.role-badge {
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  padding: 3px 10px;
-  border-radius: 4px;
-}
-
-.message.user .role-badge {
-  background-color: #eff6ff;
-  color: #1d4ed8;
-}
-
-.message.assistant .role-badge {
-  background-color: #f5f3ff;
-  color: #6d28d9;
-}
-
-.message-time {
-  font-size: 12px;
-  color: var(--color-text-muted);
-}
-
-.block-paragraph {
-  margin: 0 0 14px 0;
-}
-
-.block-paragraph:last-child {
-  margin-bottom: 0;
-}
-
-.block-heading {
-  margin: 20px 0 10px 0;
-  color: #0f172a;
-  line-height: 1.3;
-}
-
-.block-heading:first-child {
-  margin-top: 0;
-}
-
-h1.block-heading { font-size: 20px; font-weight: 700; border-bottom: 1px solid var(--color-border); padding-bottom: 6px; }
-h2.block-heading { font-size: 18px; font-weight: 600; }
-h3.block-heading { font-size: 16px; font-weight: 600; }
-h4.block-heading, h5.block-heading, h6.block-heading { font-size: 14px; font-weight: 600; }
-
-.block-code {
-  background-color: var(--color-code-bg);
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
-  padding: 12px 16px;
-  margin: 14px 0;
-  overflow-x: auto;
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
-.block-code code {
-  font-family: inherit;
-}
-
-.block-list {
-  margin: 12px 0;
-  padding-left: 24px;
-}
-
-.block-list li {
-  margin-bottom: 6px;
-}
-
-.block-quote {
-  margin: 14px 0;
-  padding: 8px 16px;
-  border-left: 4px solid var(--color-border);
-  background-color: #f8fafc;
-  color: #334155;
-  font-style: italic;
-}
-
-.table-wrapper {
-  margin: 16px 0;
-  overflow-x: auto;
-}
-
-.table-caption {
-  font-size: 13px;
-  color: var(--color-text-muted);
-  margin-bottom: 6px;
-}
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-  text-align: left;
-}
-
-table, th, td {
-  border: 1px solid var(--color-border);
-}
-
-th {
-  background-color: var(--color-table-header-bg);
-  padding: 8px 12px;
-  font-weight: 600;
-  color: #0f172a;
-}
-
-td {
-  padding: 8px 12px;
-  vertical-align: top;
-}
-
-.attachment-card {
-  background-color: #f8fafc;
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
-  padding: 12px 16px;
-  margin: 14px 0;
-}
-
-.attachment-title {
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.attachment-preview {
-  margin-top: 8px;
-  background-color: #ffffff;
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  padding: 8px 12px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  max-height: 200px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-}
-
-.unknown-block-warning {
-  background-color: var(--color-warning-bg);
-  border: 1px solid var(--color-warning-border);
-  border-radius: 6px;
-  padding: 10px 14px;
-  margin: 14px 0;
-  color: var(--color-warning-text);
-  font-size: 13px;
-}
-
-.empty-state {
-  text-align: center;
-  padding: 48px 24px;
-  background-color: var(--color-card-bg);
-  border: 1px dashed var(--color-border);
-  border-radius: 8px;
-  color: var(--color-text-muted);
-}
-
-/* ==========================================================================
-   Print Stylesheet (@media print)
-   ========================================================================== */
-@media print {
-  @page {
-    margin: 15mm;
-    size: auto;
-  }
-
-  body {
-    background-color: #ffffff !important;
-    color: #000000 !important;
-    font-size: 11pt;
-    line-height: 1.5;
-  }
-
-  .print-toolbar {
-    display: none !important;
-  }
-
-  .document-container {
-    max-width: 100% !important;
-    margin: 0 !important;
-    padding: 0 !important;
-  }
-
-  .export-header {
-    box-shadow: none !important;
-    border: 1px solid #cbd5e1 !important;
-    padding: 16px !important;
-    margin-bottom: 20px !important;
-  }
-
-  .message {
-    box-shadow: none !important;
-    border: 1px solid #cbd5e1 !important;
-    break-inside: auto;
-    page-break-inside: auto;
-    margin-bottom: 16px !important;
-    padding: 14px 18px !important;
-  }
-
-  .message.user {
-    border-left: 3.5pt solid #2563eb !important;
-  }
-
-  .message.assistant {
-    border-left: 3.5pt solid #7c3aed !important;
-  }
-
-  .message-header {
-    break-after: avoid;
-    page-break-after: avoid;
-  }
-
-  .block-code,
-  .table-wrapper,
-  table,
-  .block-quote,
-  .attachment-card,
-  .unknown-block-warning {
-    break-inside: avoid;
-    page-break-inside: avoid;
-  }
-
-  .block-code {
-    border: 1px solid #cbd5e1 !important;
-    background-color: #f8fafc !important;
-    font-size: 9.5pt !important;
-    white-space: pre-wrap !important;
-    word-break: break-all !important;
-  }
-
-  table, th, td {
-    border-color: #cbd5e1 !important;
-  }
-
-  th {
-    background-color: #f1f5f9 !important;
-    color: #000000 !important;
-  }
-
-  a {
-    color: #000000 !important;
-    text-decoration: underline !important;
-  }
-}
-`;
-
-
-  // --- src/engine/export/print-html-exporter.js ---
-  /**
- * Context Monitor - Print HTML Exporter
- *
- * Converts normalized ConversationExportData into standalone, self-contained HTML5
- * formatted for high-quality browser printing and PDF generation.
- *
- * Rules:
- * - Pure, headless, and DOM-free.
- * - Escapes all dynamic text (&, <, >, ", ').
- * - Includes dedicated @media print and @page margin 15mm stylesheet.
- * - Header includes a prominent "Print / Save as PDF" button.
- * - ZERO auto-print scripts (no window.print() in onload or script tags).
- */
-
-
-
-
-/**
- * Escapes HTML characters in untrusted strings.
- * Strictly prevents XSS injection into the exported document.
- * @param {string|number|null|undefined} text
- * @returns {string}
- */
-function escapeHtml(text) {
-  if (text === null || text === undefined) return '';
-  return String(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-/**
- * Formats a single Block into an HTML string.
- * @param {import('./types.js').Block} block
- * @returns {string}
- */
-function formatBlockToHtml(block) {
-  if (!block || typeof block !== 'object') return '';
-
-  switch (block.type) {
-    case 'paragraph': {
-      const txt = String(block.text || '').trim();
-      if (!txt) return '';
-      const safe = escapeHtml(txt).replace(/\n/g, '<br>');
-      return `<p class="block-paragraph">${safe}</p>`;
-    }
-
-    case 'heading': {
-      const lvl = Math.max(1, Math.min(6, Math.round(Number(block.level) || 1)));
-      const safe = escapeHtml(String(block.text || '').trim());
-      return `<h${lvl} class="block-heading">${safe}</h${lvl}>`;
-    }
-
-    case 'code': {
-      const lang = escapeHtml((block.language || '').trim());
-      const code = escapeHtml(block.code || '');
-      const cls = lang ? ` class="language-${lang}"` : '';
-      return `<pre class="block-code"><code${cls}>${code}</code></pre>`;
-    }
-
-    case 'table': {
-      const headers = Array.isArray(block.headers) ? block.headers : [];
-      const rows = Array.isArray(block.rows) ? block.rows : [];
-      if (headers.length === 0 && rows.length === 0) return '';
-
-      const colCount = Math.max(
-        headers.length,
-        ...rows.map(r => (Array.isArray(r) ? r.length : 0)),
-        1
-      );
-
-      const normHeaders = [];
-      for (let c = 0; c < colCount; c++) {
-        normHeaders.push(headers[c] || `Column ${c + 1}`);
-      }
-
-      const ths = normHeaders.map(h => `<th>${escapeHtml(h)}</th>`).join('');
-      const trs = rows.map(r => {
-        const tds = [];
-        for (let c = 0; c < colCount; c++) {
-          const val = Array.isArray(r) ? r[c] : '';
-          tds.push(`<td>${escapeHtml(val)}</td>`);
-        }
-        return `<tr>${tds.join('')}</tr>`;
-      }).join('');
-
-      let out = '<div class="table-wrapper">';
-      if (block.caption) {
-        out += `<p class="table-caption"><em>${escapeHtml(block.caption)}</em></p>`;
-      }
-      out += `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
-      return out;
-    }
-
-    case 'list': {
-      const items = Array.isArray(block.items) ? block.items : [];
-      if (items.length === 0) return '';
-      const tag = block.ordered ? 'ol' : 'ul';
-      const lis = items.map(item => `<li>${escapeHtml(item)}</li>`).join('');
-      return `<${tag} class="block-list">${lis}</${tag}>`;
-    }
-
-    case 'blockquote': {
-      const txt = String(block.text || '').trim();
-      if (!txt) return '';
-      const safe = escapeHtml(txt).replace(/\n/g, '<br>');
-      return `<blockquote class="block-quote">${safe}</blockquote>`;
-    }
-
-    case 'attachment': {
-      const name = escapeHtml(block.name || 'Attachment');
-      const mime = block.mimeType ? ` <span class="attachment-mime">(${escapeHtml(block.mimeType)})</span>` : '';
-      let out = `<div class="attachment-card"><div class="attachment-title">📎 <strong>Attachment:</strong> <code>${name}</code>${mime}</div>`;
-      if (block.extractedText && block.extractedText.trim()) {
-        const preview = escapeHtml(block.extractedText.trim());
-        out += `<pre class="attachment-preview"><code>${preview}</code></pre>`;
-      }
-      out += '</div>';
-      return out;
-    }
-
-    case 'unknown': {
-      const summary = escapeHtml(block.summary || 'Unrecognized content block preserved');
-      return `<div class="unknown-block-warning">⚠️ <strong>Unsupported Content:</strong> ${summary}</div>`;
-    }
-
-    default:
-      return '';
-  }
-}
-
-/**
- * Converts a normalized ConversationExportData container into a complete, printable HTML document.
- *
- * @param {import('./types.js').ConversationExportData} data
- * @param {Object} [options={}]
- * @param {boolean} [options.includeHeader=true] Whether to include the metadata banner
- * @param {string} [options.styles] Optional custom CSS overriding default print stylesheet
- * @returns {string} Self-contained HTML5 document string
- */
-function toPrintHtml(data, options = {}) {
-  const safeData = data || {};
-  const messages = Array.isArray(safeData.messages) ? safeData.messages : [];
-  const title = safeData.title || 'Conversation Export';
-  const meta = resolveExportMeta(safeData);
-  const provider = meta.provider;
-  const model = meta.model;
-  const source = meta.sourceLabel;
-  const includeHeader = options.includeHeader !== false;
-  const styles = options.styles || PRINT_STYLES;
-
-  const exportDate = safeData.exportedAt ? new Date(safeData.exportedAt).toLocaleString() : new Date().toLocaleString();
-
-  let bodyContent = '';
-
-  // 1. On-Screen Toolbar (Hidden in Print)
-  bodyContent += `
-  <header class="print-toolbar">
-    <div class="toolbar-content">
-      <div class="toolbar-title">${escapeHtml(title)}</div>
-      <div class="toolbar-actions">
-        <button type="button" class="print-button">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: middle; margin-right: 6px;"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
-          Print / Save as PDF
-        </button>
-      </div>
-    </div>
-    <div class="toolbar-tip">Tip: In your browser print dialog, choose Destination &rarr; <strong>Save as PDF</strong></div>
-  </header>`;
-
-  bodyContent += '\n  <main class="document-container">';
-
-  // 2. Metadata Banner
-  if (includeHeader) {
-    const isDomFallback = meta.sourceType === 'dom' || safeData.isPartial === true;
-    const totalTurns = typeof safeData.authoritativeTurnCount === 'number'
-      ? safeData.authoritativeTurnCount
-      : messages.length;
-    const completenessLine = isDomFallback
-      ? 'Partial, DOM fallback'
-      : `Exported ${messages.length} of ${totalTurns} messages, source: API`;
-    bodyContent += `
-    <section class="export-header">
-      <h1 class="export-title">${escapeHtml(title)}</h1>
-      <p class="export-completeness">${escapeHtml(completenessLine)}</p>
-      <div class="metadata-grid">
-        <div class="metadata-item">
-          <span class="metadata-label">Provider</span>
-          <span class="metadata-value">${escapeHtml(provider)}</span>
-        </div>
-        <div class="metadata-item">
-          <span class="metadata-label">Model</span>
-          <span class="metadata-value">${escapeHtml(model)}</span>
-        </div>
-        <div class="metadata-item">
-          <span class="metadata-label">Exported At</span>
-          <span class="metadata-value">${escapeHtml(exportDate)}</span>
-        </div>
-        <div class="metadata-item">
-          <span class="metadata-label">Messages</span>
-          <span class="metadata-value">${messages.length}</span>
-        </div>
-        <div class="metadata-item">
-          <span class="metadata-label">Source</span>
-          <span class="metadata-value">${escapeHtml(source)}</span>
-        </div>
-        <div class="metadata-item">
-          <span class="metadata-label">Evidence</span>
-          <span class="metadata-value">${escapeHtml(meta.evidenceType)}</span>
-        </div>
-      </div>
-    </section>`;
-  }
-
-  // 3. Messages or Empty State
-  if (messages.length === 0) {
-    bodyContent += `
-    <div class="empty-state">
-      <p><em>No messages in this conversation.</em></p>
-    </div>`;
-  } else {
-    for (const msg of messages) {
-      const role = (msg && msg.role) || 'assistant';
-      const roleLabel = role === 'user' ? 'User'
-        : role === 'system' ? 'System'
-        : role === 'tool' ? 'Tool Output'
-        : escapeHtml(provider || 'Assistant');
-      const timeStr = msg && msg.createdAt ? new Date(msg.createdAt).toLocaleTimeString() : '';
-      const blocks = Array.isArray(msg && msg.blocks) ? msg.blocks : [];
-
-      bodyContent += `
-    <article class="message ${escapeHtml(role)}">
-      <header class="message-header">
-        <span class="role-badge">${roleLabel}</span>
-        ${timeStr ? `<time class="message-time">${escapeHtml(timeStr)}</time>` : ''}
-      </header>
-      <div class="message-body">`;
-
-      for (const block of blocks) {
-        bodyContent += `\n        ${formatBlockToHtml(block)}`;
-      }
-
-      bodyContent += `
-      </div>
-    </article>`;
-    }
-  }
-
-  bodyContent += '\n  </main>';
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${escapeHtml(title)}</title>
-  <style>
-${styles}
-  </style>
-</head>
-<body>
-${bodyContent}
-</body>
-</html>`;
-}
-
-
   // --- src/engine/export/table-extractor.js ---
   /**
  * Context Monitor - Table Extractor for Excel Export
@@ -3445,6 +3361,8 @@ ${bodyContent}
  *   - Strips leading and trailing single quotes and spaces.
  *   - Deduplicates case-insensitively with suffix " 2", " 3", etc.
  */
+
+
 
 /**
  * Strips forbidden characters and normalizes candidate sheet names for Excel.
@@ -3529,34 +3447,12 @@ function toTables(data) {
         nearestHeading = block.text.trim();
       } else if (block.type === 'table') {
         tableCount++;
-        const headers = Array.isArray(block.headers) ? [...block.headers] : [];
-        const rawRows = Array.isArray(block.rows) ? block.rows : [];
-
-        // Determine column count
-        const colCount = Math.max(
-          headers.length,
-          ...rawRows.map(r => (Array.isArray(r) ? r.length : 0)),
-          1
-        );
-
-        // Normalize headers
-        const normHeaders = [];
-        for (let c = 0; c < colCount; c++) {
-          normHeaders.push(headers[c] !== undefined && headers[c] !== null ? String(headers[c]).trim() : `Column ${c + 1}`);
-        }
-
-        // Normalize rows (pad jagged rows to match colCount)
-        const normRows = rawRows.map(r => {
-          const cells = [];
-          for (let c = 0; c < colCount; c++) {
-            const val = Array.isArray(r) ? r[c] : '';
-            cells.push(val !== undefined && val !== null ? val : '');
-          }
-          return cells;
-        });
+        const matrix = buildTableMatrix(block);
+        const normHeaders = matrix.headers.length > 0 ? matrix.headers : ['Column 1'];
+        const normRows = matrix.rows;
 
         // Resolve sheet name
-        const rawName = block.caption || nearestHeading || `Table ${tableCount}`;
+        const rawName = block.caption || matrix.caption || nearestHeading || `Table ${tableCount}`;
         const sanitized = sanitizeSheetName(rawName, tableCount);
         const sheetName = deduplicateSheetName(sanitized, usedNamesLower);
 
@@ -3565,7 +3461,7 @@ function toTables(data) {
           headers: normHeaders,
           rows: normRows,
           sourceMessageIndex: msgIdx,
-          caption: block.caption || null
+          caption: block.caption || matrix.caption || null
         });
       }
     });
@@ -4019,6 +3915,792 @@ function toExcel(data, extractedTables = null) {
 
   // 5. Pack into ZIP archive
   return buildZipArchive(files);
+}
+
+
+  // --- src/engine/export/docx-exporter.js ---
+  /**
+ * Context Monitor - DOCX Exporter
+ *
+ * Converts normalized ConversationExportData into a Microsoft Word (.docx)
+ * document using the `docx` library passed in by the caller.
+ * 100% pure, headless, and DOM-free.
+ */
+
+
+
+
+/**
+ * Splits a string into TextRuns, handling basic inline **bold** and `code` spans.
+ * @param {string} text
+ * @param {object} docxLib
+ * @returns {Array<object>}
+ */
+function parseInlineRuns(text, docxLib) {
+  const { TextRun } = docxLib;
+  const str = String(text || '');
+  if (!str) return [new TextRun('')];
+
+  const runs = [];
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIdx = 0;
+  let match;
+
+  while ((match = tokenRe.exec(str)) !== null) {
+    if (match.index > lastIdx) {
+      runs.push(new TextRun(str.slice(lastIdx, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith('**') && token.endsWith('**')) {
+      runs.push(new TextRun({ text: token.slice(2, -2), bold: true }));
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      runs.push(new TextRun({ text: token.slice(1, -1), font: 'Courier New', size: 20 }));
+    }
+    lastIdx = match.index + token.length;
+  }
+
+  if (lastIdx < str.length) {
+    runs.push(new TextRun(str.slice(lastIdx)));
+  }
+
+  return runs.length > 0 ? runs : [new TextRun('')];
+}
+
+/**
+ * Recursively converts nested ListItem[] into docx Paragraph[] with indentation.
+ * @param {Array<import('./types.js').ListItem>} items
+ * @param {boolean} ordered
+ * @param {number} level
+ * @param {object} docxLib
+ * @returns {Array<object>}
+ */
+function buildListParagraphs(items, ordered, level, docxLib) {
+  const { Paragraph, TextRun } = docxLib;
+  const out = [];
+  const indentTwips = (level + 1) * 360;
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const prefix = ordered ? `${i + 1}. ` : '• ';
+
+    if (typeof item === 'string' || typeof item === 'number') {
+      out.push(new Paragraph({
+        indent: { left: indentTwips },
+        spacing: { after: 60 },
+        children: [
+          new TextRun({ text: prefix, bold: ordered }),
+          ...parseInlineRuns(String(item).trim(), docxLib)
+        ]
+      }));
+    } else if (item && typeof item === 'object') {
+      const text = String(item.text || '').trim();
+      out.push(new Paragraph({
+        indent: { left: indentTwips },
+        spacing: { after: 60 },
+        children: [
+          new TextRun({ text: prefix, bold: ordered }),
+          ...parseInlineRuns(text, docxLib)
+        ]
+      }));
+      const subItems = Array.isArray(item.items)
+        ? item.items
+        : (Array.isArray(item.children) ? item.children : []);
+      if (subItems.length > 0) {
+        const subOrdered = item.ordered !== undefined ? Boolean(item.ordered) : ordered;
+        out.push(...buildListParagraphs(subItems, subOrdered, level + 1, docxLib));
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Converts a single Block into docx Paragraph/Table children.
+ * @param {import('./types.js').Block} block
+ * @param {object} docxLib
+ * @returns {Array<object>}
+ */
+function formatBlockToDocx(block, docxLib) {
+  if (!block || typeof block !== 'object') return [];
+  const {
+    Paragraph,
+    TextRun,
+    HeadingLevel,
+    Table,
+    TableRow,
+    TableCell,
+    WidthType,
+    BorderStyle,
+    ShadingType
+  } = docxLib;
+
+  const headingMap = [
+    HeadingLevel.HEADING_1,
+    HeadingLevel.HEADING_2,
+    HeadingLevel.HEADING_3,
+    HeadingLevel.HEADING_4,
+    HeadingLevel.HEADING_5,
+    HeadingLevel.HEADING_6
+  ];
+
+  switch (block.type) {
+    case 'paragraph': {
+      const txt = String(block.text || '').trim();
+      if (!txt) return [];
+      return [new Paragraph({
+        spacing: { after: 120 },
+        children: parseInlineRuns(txt, docxLib)
+      })];
+    }
+
+    case 'heading': {
+      const lvl = Math.max(1, Math.min(6, Math.round(Number(block.level) || 1)));
+      const txt = String(block.text || '').trim();
+      return [new Paragraph({
+        heading: headingMap[lvl - 1] || HeadingLevel.HEADING_2,
+        spacing: { before: 160, after: 80 },
+        children: [new TextRun(txt)]
+      })];
+    }
+
+    case 'code': {
+      const code = String(block.code || '');
+      const lang = String(block.language || '').trim();
+      const out = [];
+      if (lang) {
+        out.push(new Paragraph({
+          spacing: { before: 80, after: 20 },
+          children: [new TextRun({ text: lang, bold: true, size: 18, color: '475569' })]
+        }));
+      }
+      const lines = code.split(/\r\n|\r|\n/);
+      const runs = [];
+      for (let i = 0; i < lines.length; i++) {
+        runs.push(new TextRun({
+          text: lines[i],
+          font: 'Courier New',
+          size: 19,
+          break: i > 0 ? 1 : 0
+        }));
+      }
+      out.push(new Paragraph({
+        spacing: { after: 120 },
+        shading: ShadingType ? { type: ShadingType.CLEAR, fill: 'F1F5F9' } : undefined,
+        children: runs
+      }));
+      return out;
+    }
+
+    case 'table': {
+      const matrix = buildTableMatrix(block);
+      if (matrix.headers.length === 0 && matrix.rows.length === 0) return [];
+
+      const out = [];
+      if (matrix.caption) {
+        out.push(new Paragraph({
+          spacing: { after: 60 },
+          children: [new TextRun({ text: `Table: ${matrix.caption}`, italics: true, color: '475569' })]
+        }));
+      }
+
+      const headerRow = new TableRow({
+        tableHeader: true,
+        children: matrix.headers.map(h => new TableCell({
+          shading: ShadingType ? { type: ShadingType.CLEAR, fill: 'E2E8F0' } : undefined,
+          children: [new Paragraph({
+            children: [new TextRun({ text: String(h || ''), bold: true, size: 20 })]
+          })]
+        }))
+      });
+
+      const bodyRows = matrix.rows.map(row => new TableRow({
+        children: row.map(cell => new TableCell({
+          children: [new Paragraph({
+            children: [new TextRun({ text: String(cell ?? ''), size: 20 })]
+          })]
+        }))
+      }));
+
+      out.push(new Table({
+        width: WidthType ? { size: 100, type: WidthType.PERCENTAGE } : undefined,
+        rows: [headerRow, ...bodyRows]
+      }));
+      out.push(new Paragraph({ spacing: { after: 120 }, children: [] }));
+      return out;
+    }
+
+    case 'list': {
+      const items = Array.isArray(block.items) ? block.items : [];
+      if (items.length === 0) return [];
+      const paragraphs = buildListParagraphs(items, Boolean(block.ordered), 0, docxLib);
+      paragraphs.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
+      return paragraphs;
+    }
+
+    case 'blockquote': {
+      const txt = String(block.text || '').trim();
+      if (!txt) return [];
+      return [new Paragraph({
+        indent: { left: 360 },
+        border: BorderStyle ? {
+          left: { color: '94A3B8', space: 8, style: BorderStyle.SINGLE, size: 12 }
+        } : undefined,
+        spacing: { after: 120 },
+        children: [new TextRun({ text: txt, italics: true, color: '475569' })]
+      })];
+    }
+
+    case 'attachment': {
+      const name = String(block.name || 'Attachment').trim();
+      const out = [new Paragraph({
+        spacing: { after: 60 },
+        children: [
+          new TextRun({ text: 'Attachment: ', bold: true }),
+          new TextRun({ text: name, font: 'Courier New', size: 20 })
+        ]
+      })];
+      if (block.extractedText && block.extractedText.trim()) {
+        out.push(new Paragraph({
+          indent: { left: 360 },
+          spacing: { after: 120 },
+          children: [new TextRun({ text: block.extractedText.trim(), size: 20, color: '475569' })]
+        }));
+      }
+      return out;
+    }
+
+    case 'image': {
+      const alt = String(block.alt || '').trim();
+      const src = String(block.src || '').trim();
+      const label = src ? `[Image: ${alt || src}] (${src})` : `[Image: ${alt || 'unavailable'}]`;
+      return [new Paragraph({
+        spacing: { after: 100 },
+        children: [new TextRun({ text: label, italics: true, color: '475569' })]
+      })];
+    }
+
+    case 'math': {
+      const tex = String(block.tex || '').trim();
+      if (!tex) return [];
+      const formatted = block.display === false ? `$${tex}$` : `$$${tex}$$`;
+      return [new Paragraph({
+        spacing: { after: 100 },
+        children: [new TextRun({ text: formatted, font: 'Courier New', size: 20 })]
+      })];
+    }
+
+    case 'footnote': {
+      const num = Math.max(1, Math.round(Number(block.number) || 1));
+      const title = String(block.title || '').trim();
+      const url = String(block.url || '').trim();
+      let refText = '';
+      if (title && url) refText = `[${num}] ${title} (${url})`;
+      else if (url) refText = `[${num}] ${url}`;
+      else if (title) refText = `[${num}] ${title}`;
+      if (!refText) return [];
+      return [new Paragraph({
+        spacing: { after: 60 },
+        children: [new TextRun({ text: refText, size: 18, color: '475569' })]
+      })];
+    }
+
+    case 'artifact': {
+      const title = String(block.title || '').trim();
+      const url = String(block.url || '').trim();
+      let text = 'Artifact (details unavailable)';
+      if (title && url) text = `Artifact: ${title} (${url})`;
+      else if (title) text = `Artifact: ${title}`;
+      else if (url) text = `Artifact: ${url}`;
+      return [new Paragraph({
+        indent: { left: 240 },
+        spacing: { after: 100 },
+        children: [new TextRun({ text, italics: true, color: '334155' })]
+      })];
+    }
+
+    case 'unknown': {
+      const summary = block.summary || block.rawType || 'Unsupported content block';
+      const out = [new Paragraph({
+        spacing: { after: 60 },
+        children: [new TextRun({ text: `[Unsupported block: ${summary}]`, bold: true, color: 'B45309' })]
+      })];
+      if (block.rawSnippet) {
+        out.push(new Paragraph({
+          indent: { left: 240 },
+          spacing: { after: 100 },
+          children: [new TextRun({ text: String(block.rawSnippet), font: 'Courier New', size: 18 })]
+        }));
+      }
+      return out;
+    }
+
+    default:
+      return [];
+  }
+}
+
+/**
+ * Exports ConversationExportData to a Word (.docx) binary buffer.
+ *
+ * @param {import('./types.js').ConversationExportData} data
+ * @param {object} docxLib Loaded `docx` module/global
+ * @returns {Promise<Uint8Array>}
+ */
+async function toDocx(data, docxLib) {
+  if (!docxLib || !docxLib.Document || !docxLib.Packer) {
+    throw new Error('toDocx requires a valid docx library instance');
+  }
+
+  const { Document, Packer, Paragraph, TextRun, HeadingLevel } = docxLib;
+  const messages = Array.isArray(data?.messages) ? data.messages : [];
+  const title = data?.title || 'Conversation Export';
+  const meta = resolveExportMeta(data);
+  const parsedDate = data?.exportedAt ? new Date(data.exportedAt) : new Date();
+  const dateStr = (Number.isFinite(parsedDate.getTime()) ? parsedDate : new Date())
+    .toISOString()
+    .replace('T', ' ')
+    .slice(0, 19) + ' UTC';
+
+  const children = [
+    new Paragraph({
+      heading: HeadingLevel.TITLE || HeadingLevel.HEADING_1,
+      spacing: { after: 120 },
+      children: [new TextRun(`Chat Export: ${title}`)]
+    }),
+    new Paragraph({
+      spacing: { after: 40 },
+      children: [new TextRun(`Provider: ${meta.provider} | Model: ${meta.model}`)]
+    }),
+    new Paragraph({
+      spacing: { after: 40 },
+      children: [new TextRun(`Exported: ${dateStr} | Messages: ${messages.length}`)]
+    }),
+    new Paragraph({
+      spacing: { after: 200 },
+      children: [new TextRun(`Source: ${meta.sourceLabel} | Evidence: ${meta.evidenceType}`)]
+    })
+  ];
+
+  if (messages.length === 0) {
+    children.push(new Paragraph({
+      children: [new TextRun({ text: '(No messages in this conversation)', italics: true })]
+    }));
+  } else {
+    for (const msg of messages) {
+      const role = msg.role || 'assistant';
+      let roleLabel = 'Assistant';
+      if (role === 'user') roleLabel = 'User';
+      else if (role === 'system') roleLabel = 'System';
+      else if (role === 'tool') roleLabel = 'Tool Output';
+
+      let timeLabel = '';
+      if (typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt)) {
+        const msgDate = new Date(msg.createdAt);
+        if (Number.isFinite(msgDate.getTime())) {
+          timeLabel = ` · ${msgDate.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+        }
+      }
+
+      children.push(new Paragraph({
+        heading: HeadingLevel.HEADING_2,
+        spacing: { before: 200, after: 100 },
+        children: [new TextRun(`${roleLabel}${timeLabel}`)]
+      }));
+
+      const blocks = Array.isArray(msg.blocks) ? msg.blocks : [];
+      for (const block of blocks) {
+        children.push(...formatBlockToDocx(block, docxLib));
+      }
+    }
+  }
+
+  const doc = new Document({
+    sections: [{ children }]
+  });
+
+  if (typeof Packer.toArrayBuffer === 'function') {
+    const ab = await Packer.toArrayBuffer(doc);
+    return new Uint8Array(ab);
+  }
+  const buf = await Packer.toBuffer(doc);
+  return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+}
+
+
+  // --- src/engine/export/pdf-exporter.js ---
+  /**
+ * Context Monitor - PDF Exporter
+ *
+ * Converts normalized ConversationExportData into a PDF document using `pdfmake`
+ * (default Roboto font) passed in by the caller.
+ * 100% pure, headless, and DOM-free.
+ */
+
+
+
+
+const SUPPORTED_PUNCTUATION = new Set([
+  '\u201C', // “
+  '\u201D', // ”
+  '\u2018', // ‘
+  '\u2019', // ’
+  '\u2014', // —
+  '\u2013', // –
+  '\u2022', // •
+  '\u2026', // …
+  '\u00B0', // °
+  '\u00B1', // ±
+  '\u00D7', // ×
+  '\u00F7', // ÷
+  '\u20AC', // €
+  '\u00A3', // £
+  '\u00A5'  // ¥
+]);
+
+/**
+ * Replaces characters outside Roboto's supported Latin/punctuation range with `?`
+ * and increments `counter.count` for each replaced code point.
+ *
+ * @param {*} text
+ * @param {{ count: number }} counter
+ * @returns {string}
+ */
+function sanitizePdfText(text, counter = { count: 0 }) {
+  if (text === null || text === undefined) return '';
+  const str = String(text);
+  let out = '';
+
+  for (const ch of str) {
+    const cp = ch.codePointAt(0);
+    if (
+      cp === 0x09 ||
+      cp === 0x0a ||
+      cp === 0x0d ||
+      (cp >= 0x20 && cp <= 0x024f) ||
+      SUPPORTED_PUNCTUATION.has(ch)
+    ) {
+      out += ch;
+    } else {
+      out += '?';
+      counter.count++;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Recursively builds pdfmake list structures (`ul` / `ol`) supporting nested items.
+ * @param {Array<import('./types.js').ListItem>} items
+ * @param {boolean} ordered
+ * @param {{ count: number }} counter
+ * @returns {object}
+ */
+function buildPdfList(items, ordered, counter) {
+  const key = ordered ? 'ol' : 'ul';
+  const entries = [];
+
+  for (const item of items) {
+    if (typeof item === 'string' || typeof item === 'number') {
+      entries.push(sanitizePdfText(String(item).trim(), counter));
+    } else if (item && typeof item === 'object') {
+      const text = sanitizePdfText(String(item.text || '').trim(), counter);
+      const subItems = Array.isArray(item.items)
+        ? item.items
+        : (Array.isArray(item.children) ? item.children : []);
+      if (subItems.length > 0) {
+        const subOrdered = item.ordered !== undefined ? Boolean(item.ordered) : ordered;
+        entries.push({
+          stack: [
+            text || ' ',
+            buildPdfList(subItems, subOrdered, counter)
+          ]
+        });
+      } else {
+        entries.push(text);
+      }
+    }
+  }
+
+  return {
+    [key]: entries,
+    margin: [0, 2, 0, 6]
+  };
+}
+
+/**
+ * Formats a single Block into pdfmake content node(s).
+ * @param {import('./types.js').Block} block
+ * @param {{ count: number }} counter
+ * @returns {Array<object>}
+ */
+function formatBlockToPdf(block, counter) {
+  if (!block || typeof block !== 'object') return [];
+  const s = (val) => sanitizePdfText(val, counter);
+
+  switch (block.type) {
+    case 'paragraph': {
+      const txt = s(String(block.text || '').trim());
+      return txt ? [{ text: txt, margin: [0, 0, 0, 6] }] : [];
+    }
+
+    case 'heading': {
+      const lvl = Math.max(1, Math.min(6, Math.round(Number(block.level) || 1)));
+      const sizes = [16, 14, 12.5, 11.5, 10.5, 10];
+      const txt = s(String(block.text || '').trim());
+      return [{
+        text: txt,
+        fontSize: sizes[lvl - 1] || 11,
+        bold: true,
+        margin: [0, 8, 0, 4]
+      }];
+    }
+
+    case 'code': {
+      const code = s(String(block.code || ''));
+      const lang = s(String(block.language || '').trim());
+      const out = [];
+      if (lang) {
+        out.push({ text: lang, fontSize: 8.5, bold: true, color: '#475569', margin: [0, 4, 0, 2] });
+      }
+      out.push({
+        table: {
+          widths: ['*'],
+          body: [[{ text: code || ' ', fontSize: 8.5, color: '#0F172A', margin: [6, 5, 6, 5] }]]
+        },
+        layout: {
+          fillColor: () => '#F1F5F9',
+          hLineColor: () => '#CBD5E1',
+          vLineColor: () => '#CBD5E1'
+        },
+        margin: [0, 0, 0, 8]
+      });
+      return out;
+    }
+
+    case 'table': {
+      const matrix = buildTableMatrix(block);
+      if (matrix.headers.length === 0 && matrix.rows.length === 0) return [];
+
+      const out = [];
+      if (matrix.caption) {
+        out.push({
+          text: s(`Table: ${matrix.caption}`),
+          italics: true,
+          fontSize: 9,
+          color: '#475569',
+          margin: [0, 4, 0, 2]
+        });
+      }
+
+      const headerCells = matrix.headers.map(h => ({
+        text: s(h),
+        bold: true,
+        fontSize: 9,
+        fillColor: '#E2E8F0'
+      }));
+      const bodyRows = matrix.rows.map(row =>
+        row.map(cell => ({ text: s(cell), fontSize: 9 }))
+      );
+
+      out.push({
+        table: {
+          headerRows: 1,
+          widths: matrix.headers.map(() => '*'),
+          body: [headerCells, ...bodyRows]
+        },
+        layout: 'lightHorizontalLines',
+        margin: [0, 2, 0, 8]
+      });
+      return out;
+    }
+
+    case 'list': {
+      const items = Array.isArray(block.items) ? block.items : [];
+      if (items.length === 0) return [];
+      return [buildPdfList(items, Boolean(block.ordered), counter)];
+    }
+
+    case 'blockquote': {
+      const txt = s(String(block.text || '').trim());
+      if (!txt) return [];
+      return [{
+        text: txt,
+        italics: true,
+        color: '#475569',
+        margin: [12, 2, 0, 6]
+      }];
+    }
+
+    case 'attachment': {
+      const name = s(String(block.name || 'Attachment').trim());
+      const out = [{
+        text: `Attachment: ${name}`,
+        bold: true,
+        fontSize: 9.5,
+        margin: [0, 2, 0, 2]
+      }];
+      if (block.extractedText && block.extractedText.trim()) {
+        out.push({
+          text: s(block.extractedText.trim()),
+          fontSize: 9,
+          color: '#475569',
+          margin: [12, 0, 0, 6]
+        });
+      }
+      return out;
+    }
+
+    case 'image': {
+      const alt = s(String(block.alt || '').trim());
+      const src = s(String(block.src || '').trim());
+      const label = src ? `[Image: ${alt || src}] (${src})` : `[Image: ${alt || 'unavailable'}]`;
+      return [{ text: label, italics: true, color: '#475569', margin: [0, 2, 0, 6] }];
+    }
+
+    case 'math': {
+      const tex = s(String(block.tex || '').trim());
+      if (!tex) return [];
+      const formatted = block.display === false ? `$${tex}$` : `$$${tex}$$`;
+      return [{ text: formatted, fontSize: 9.5, color: '#1E293B', margin: [0, 2, 0, 6] }];
+    }
+
+    case 'footnote': {
+      const num = Math.max(1, Math.round(Number(block.number) || 1));
+      const title = s(String(block.title || '').trim());
+      const url = s(String(block.url || '').trim());
+      let refText = '';
+      if (title && url) refText = `[${num}] ${title} (${url})`;
+      else if (url) refText = `[${num}] ${url}`;
+      else if (title) refText = `[${num}] ${title}`;
+      return refText ? [{ text: refText, fontSize: 8.5, color: '#475569', margin: [0, 1, 0, 3] }] : [];
+    }
+
+    case 'artifact': {
+      const title = s(String(block.title || '').trim());
+      const url = s(String(block.url || '').trim());
+      let text = 'Artifact (details unavailable)';
+      if (title && url) text = `Artifact: ${title} (${url})`;
+      else if (title) text = `Artifact: ${title}`;
+      else if (url) text = `Artifact: ${url}`;
+      return [{ text, italics: true, color: '#334155', margin: [8, 2, 0, 6] }];
+    }
+
+    case 'unknown': {
+      const summary = s(block.summary || block.rawType || 'Unsupported content block');
+      const out = [{
+        text: `[Unsupported block: ${summary}]`,
+        bold: true,
+        color: '#B45309',
+        margin: [0, 2, 0, 4]
+      }];
+      if (block.rawSnippet) {
+        out.push({
+          text: s(String(block.rawSnippet)),
+          fontSize: 8.5,
+          margin: [8, 0, 0, 6]
+        });
+      }
+      return out;
+    }
+
+    default:
+      return [];
+  }
+}
+
+/**
+ * Exports ConversationExportData to a PDF binary buffer via pdfmake.
+ *
+ * @param {import('./types.js').ConversationExportData} data
+ * @param {Object} libs
+ * @param {object} libs.pdfMake Loaded `pdfmake` instance
+ * @param {object} [libs.vfsFonts] Virtual filesystem font map (`Roboto-*.ttf`)
+ * @returns {Promise<{ bytes: Uint8Array, replacedChars: number }>}
+ */
+async function toPdf(data, { pdfMake, vfsFonts } = {}) {
+  if (!pdfMake || typeof pdfMake.createPdf !== 'function') {
+    throw new Error('toPdf requires a valid pdfMake instance');
+  }
+
+  if (vfsFonts) {
+    if (typeof pdfMake.addVirtualFileSystem === 'function') {
+      pdfMake.addVirtualFileSystem(vfsFonts);
+    } else {
+      pdfMake.vfs = vfsFonts;
+    }
+  }
+
+  const counter = { count: 0 };
+  const s = (val) => sanitizePdfText(val, counter);
+
+  const messages = Array.isArray(data?.messages) ? data.messages : [];
+  const title = s(data?.title || 'Conversation Export');
+  const meta = resolveExportMeta(data);
+  const parsedDate = data?.exportedAt ? new Date(data.exportedAt) : new Date();
+  const dateStr = (Number.isFinite(parsedDate.getTime()) ? parsedDate : new Date())
+    .toISOString()
+    .replace('T', ' ')
+    .slice(0, 19) + ' UTC';
+
+  const content = [
+    { text: `Chat Export: ${title}`, fontSize: 18, bold: true, margin: [0, 0, 0, 6] },
+    { text: s(`Provider: ${meta.provider} | Model: ${meta.model}`), fontSize: 9.5, color: '#475569', margin: [0, 0, 0, 2] },
+    { text: s(`Exported: ${dateStr} | Messages: ${messages.length}`), fontSize: 9.5, color: '#475569', margin: [0, 0, 0, 2] },
+    { text: s(`Source: ${meta.sourceLabel} | Evidence: ${meta.evidenceType}`), fontSize: 9.5, color: '#475569', margin: [0, 0, 0, 12] }
+  ];
+
+  if (messages.length === 0) {
+    content.push({ text: '(No messages in this conversation)', italics: true, color: '#64748B' });
+  } else {
+    for (const msg of messages) {
+      const role = msg.role || 'assistant';
+      let roleLabel = 'Assistant';
+      if (role === 'user') roleLabel = 'User';
+      else if (role === 'system') roleLabel = 'System';
+      else if (role === 'tool') roleLabel = 'Tool Output';
+
+      let timeLabel = '';
+      if (typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt)) {
+        const msgDate = new Date(msg.createdAt);
+        if (Number.isFinite(msgDate.getTime())) {
+          timeLabel = ` - ${msgDate.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+        }
+      }
+
+      content.push({
+        text: s(`${roleLabel}${timeLabel}`),
+        fontSize: 12.5,
+        bold: true,
+        color: '#0F172A',
+        margin: [0, 10, 0, 4]
+      });
+
+      const blocks = Array.isArray(msg.blocks) ? msg.blocks : [];
+      for (const block of blocks) {
+        content.push(...formatBlockToPdf(block, counter));
+      }
+    }
+  }
+
+  const docDefinition = {
+    defaultStyle: {
+      font: 'Roboto',
+      fontSize: 10,
+      lineHeight: 1.35
+    },
+    content
+  };
+
+  const pdfDoc = pdfMake.createPdf(docDefinition);
+  const rawBuf = await pdfDoc.getBuffer();
+  const bytes = rawBuf instanceof Uint8Array ? rawBuf : new Uint8Array(rawBuf);
+
+  return {
+    bytes,
+    replacedChars: counter.count
+  };
 }
 
 
@@ -7789,18 +8471,108 @@ class ClaudeNavRail {
 const UI_CHROME_SELECTORS = [
   'button',
   '.sr-only',
+  '.cdk-visually-hidden',
+  '.screen-reader-only',
   '[aria-hidden="true"]',
   '[data-testid*="copy"]',
   '[data-testid*="edit"]',
   '[data-testid*="thumbs"]',
+  '[data-testid*="regenerate"]',
+  '[data-testid*="good-response"]',
+  '[data-testid*="bad-response"]',
+  '[data-testid*="feedback"]',
+  '[data-test-id*="copy"]',
+  '[data-test-id*="thumb"]',
+  '[data-test-id*="feedback"]',
+  '[aria-label*="Copy"]',
+  '[aria-label*="Regenerate"]',
+  '[aria-label*="Good response"]',
+  '[aria-label*="Bad response"]',
   '.text-xs',
   'div[class*="toolbar"]',
-  'div[class*="feedback"]'
+  'div[class*="feedback"]',
+  'div[class*="speech"]',
+  '.response-footer',
+  '.message-actions',
+  'model-thoughts',
+  'mat-icon'
 ];
+
+const CITATION_SELECTORS = [
+  'a[data-testid*="citation"]',
+  'a[class*="citation"]',
+  '[data-testid*="citation"] a[href]',
+  '[class*="citation"] a[href]',
+  'sup a[href]',
+  'a.source-chip',
+  '.source-chip a[href]',
+  '.source-link[href]',
+  'source-footnote a[href]',
+  'source-footnote',
+  '[data-source-url]',
+  'button[data-citation-url]'
+];
+
+function stripOuterMathDelimiters(tex) {
+  let s = String(tex || '').trim();
+  if (s.startsWith('$$') && s.endsWith('$$') && s.length >= 4) {
+    s = s.slice(2, -2).trim();
+  } else if (s.startsWith('$') && s.endsWith('$') && s.length >= 2) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function replaceNodeWithText(el, text) {
+  if (!el) return;
+  if (typeof el.replaceWith === 'function' && el.ownerDocument?.createTextNode) {
+    el.replaceWith(el.ownerDocument.createTextNode(text));
+    return;
+  }
+  if (typeof document !== 'undefined' && typeof el.replaceWith === 'function' && typeof el.nodeType === 'number') {
+    el.replaceWith(document.createTextNode(text));
+    return;
+  }
+  el.textContent = text;
+  if (Array.isArray(el.children)) el.children.length = 0;
+  if (Array.isArray(el.childNodes)) el.childNodes.length = 0;
+}
+
+function isProtectedFromChromeRemoval(el) {
+  const tag = el.tagName ? el.tagName.toLowerCase() : '';
+  const testId = el.getAttribute?.('data-testid') || '';
+  const cls = typeof el.className === 'string' ? el.className : '';
+  if (tag === 'button') {
+    if (
+      testId.includes('attachment') ||
+      testId.includes('artifact') ||
+      testId.includes('citation') ||
+      cls.includes('artifact') ||
+      cls.includes('citation') ||
+      el.hasAttribute?.('data-citation-url') ||
+      el.hasAttribute?.('data-source-url')
+    ) {
+      return true;
+    }
+  }
+  if (el.getAttribute?.('aria-hidden') === 'true') {
+    if (
+      cls.includes('katex-mathml') ||
+      el.classList?.contains?.('katex') ||
+      tag === 'mjx-container' ||
+      el.hasAttribute?.('data-tex') ||
+      el.hasAttribute?.('data-latex') ||
+      Boolean(el.querySelector?.('annotation[encoding="application/x-tex"], [data-tex], [data-latex]'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 class DOMBlockParser {
   /**
-   * Cleans a cloned node by removing UI chrome.
+   * Cleans a cloned node by removing UI chrome while preserving math, citations, attachments, and artifacts.
    * @param {Element} element
    * @returns {Element} Cloned and cleaned element
    */
@@ -7809,17 +8581,132 @@ class DOMBlockParser {
     const clone = element.cloneNode(true);
     for (const sel of UI_CHROME_SELECTORS) {
       if (typeof clone.querySelectorAll === 'function') {
-        const matches = clone.querySelectorAll(sel);
+        let matches;
+        try {
+          matches = Array.from(clone.querySelectorAll(sel) || []);
+        } catch (_) {
+          matches = [];
+        }
         for (const m of matches) {
-          // Keep button text if it represents an attachment link, otherwise remove
-          if (m.tagName.toLowerCase() === 'button' && m.getAttribute('data-testid')?.includes('attachment')) {
+          if (isProtectedFromChromeRemoval(m)) {
             continue;
           }
-          m.remove();
+          m.remove?.();
         }
       }
     }
     return clone;
+  }
+
+  /**
+   * Extracts LaTeX math from KaTeX (`annotation[encoding="application/x-tex"]`) and
+   * MathJax (`data-tex` / `data-latex`), replacing nodes with `$...$` or `$$...$$`.
+   * @param {Element} root
+   */
+  static normalizeMathNodes(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+
+    // 1. KaTeX display blocks first so inner .katex is not processed twice
+    const katexDisplays = Array.from(root.querySelectorAll('.katex-display') || []);
+    for (const el of katexDisplays) {
+      const ann = el.querySelector?.('annotation[encoding="application/x-tex"]');
+      const tex = stripOuterMathDelimiters(ann?.textContent || '');
+      if (tex) {
+        replaceNodeWithText(el, `$$${tex}$$`);
+      }
+    }
+
+    // 2. Remaining KaTeX inline nodes
+    const katexNodes = Array.from(root.querySelectorAll('.katex') || []);
+    for (const el of katexNodes) {
+      const ann = el.querySelector?.('annotation[encoding="application/x-tex"]');
+      const tex = stripOuterMathDelimiters(ann?.textContent || '');
+      if (!tex) continue;
+      const isDisplay = el.getAttribute?.('data-display') === 'true' ||
+        el.getAttribute?.('display') === 'true' ||
+        Boolean(el.querySelector?.('math[display="block"]'));
+      replaceNodeWithText(el, isDisplay ? `$$${tex}$$` : `$${tex}$`);
+    }
+
+    // 3. MathJax / data-tex / data-latex nodes
+    const mathJaxNodes = Array.from(root.querySelectorAll('[data-tex], [data-latex], mjx-container') || []);
+    for (const el of mathJaxNodes) {
+      const rawTex = el.getAttribute?.('data-tex') ||
+        el.getAttribute?.('data-latex') ||
+        el.querySelector?.('[data-tex]')?.getAttribute?.('data-tex') ||
+        el.querySelector?.('[data-latex]')?.getAttribute?.('data-latex') ||
+        el.querySelector?.('annotation[encoding="application/x-tex"]')?.textContent ||
+        '';
+      const tex = stripOuterMathDelimiters(rawTex);
+      if (!tex) continue;
+      const tag = el.tagName ? el.tagName.toLowerCase() : '';
+      const cls = typeof el.className === 'string' ? el.className : '';
+      const isDisplay = el.getAttribute?.('display') === 'true' ||
+        el.getAttribute?.('data-display') === 'true' ||
+        cls.includes('math-block') ||
+        cls.includes('math-display') ||
+        cls.includes('display-math') ||
+        (tag === 'div' && (el.hasAttribute?.('data-tex') || el.hasAttribute?.('data-latex')));
+      replaceNodeWithText(el, isDisplay ? `$$${tex}$$` : `$${tex}$`);
+    }
+  }
+
+  /**
+   * Extracts citation chips/links, replaces them inline with `[^N]`, and appends to `citations`.
+   * @param {Element} root
+   * @param {Array<{ number: number, title: string, url: string }>} citations
+   */
+  static extractCitations(root, citations) {
+    if (!root || typeof root.querySelectorAll !== 'function' || !Array.isArray(citations)) return;
+    const seen = new Set();
+    const byKey = new Map();
+    for (const existing of citations) {
+      byKey.set(existing.url || existing.title, existing);
+    }
+
+    for (const sel of CITATION_SELECTORS) {
+      let matches;
+      try {
+        matches = Array.from(root.querySelectorAll(sel) || []);
+      } catch (_) {
+        matches = [];
+      }
+      for (const el of matches) {
+        if (seen.has(el)) continue;
+        if (el.closest?.('pre, code')) continue;
+        // Skip wrapper if a child anchor is also matched
+        if (el.tagName?.toLowerCase() !== 'a' && el.querySelector?.('a[href]')) continue;
+        seen.add(el);
+
+        const url = (
+          el.getAttribute?.('href') ||
+          el.getAttribute?.('data-source-url') ||
+          el.getAttribute?.('data-citation-url') ||
+          el.getAttribute?.('data-url') ||
+          ''
+        ).trim();
+        const title = (
+          el.getAttribute?.('title') ||
+          el.getAttribute?.('aria-label') ||
+          el.textContent ||
+          ''
+        ).trim();
+
+        if (!url && !title) continue;
+        const key = url || title;
+        let entry = byKey.get(key);
+        if (!entry) {
+          entry = {
+            number: citations.length + 1,
+            title: title || url,
+            url
+          };
+          citations.push(entry);
+          byKey.set(key, entry);
+        }
+        replaceNodeWithText(el, `[^${entry.number}]`);
+      }
+    }
   }
 
   /**
@@ -7838,65 +8725,191 @@ class DOMBlockParser {
   }
 
   /**
-   * Parses an HTML table element into TableBlock.
+   * Parses an HTML table element into TableBlock, preserving rowSpan/colSpan and multi-row headers.
    * @param {Element} tableEl
    * @param {string} [caption]
    * @returns {import('../../engine/export/types.js').TableBlock}
    */
   static parseTable(tableEl, caption = '') {
-    const headers = [];
-    const rows = [];
+    const rawHeaderRows = [];
+    const rawBodyRows = [];
 
     const trs = tableEl.querySelectorAll ? Array.from(tableEl.querySelectorAll('tr')) : [];
 
     for (let idx = 0; idx < trs.length; idx++) {
       const tr = trs[idx];
-      const ths = tr.querySelectorAll ? Array.from(tr.querySelectorAll('th')) : [];
-      const tds = tr.querySelectorAll ? Array.from(tr.querySelectorAll('td')) : [];
+      const cellNodes = Array.from(tr.children || []).filter(c => {
+        const t = c.tagName ? c.tagName.toLowerCase() : '';
+        return t === 'th' || t === 'td';
+      });
+      const fallbackNodes = cellNodes.length > 0
+        ? cellNodes
+        : (tr.querySelectorAll ? Array.from(tr.querySelectorAll('th, td')) : []);
 
-      if (ths.length > 0 && headers.length === 0) {
-        headers.push(...ths.map(th => (th.textContent || '').trim()));
+      if (fallbackNodes.length === 0) continue;
+
+      const rawCells = fallbackNodes.map(cell => {
+        const text = (cell.textContent || '').trim();
+        const rowSpan = Math.max(1, parseInt(cell.rowSpan || cell.getAttribute?.('rowspan') || '1', 10) || 1);
+        const colSpan = Math.max(1, parseInt(cell.colSpan || cell.getAttribute?.('colspan') || '1', 10) || 1);
+        return { text, rowSpan, colSpan };
+      });
+
+      const inThead = tr.parentElement?.tagName?.toLowerCase() === 'thead';
+      const allTh = fallbackNodes.every(c => c.tagName?.toLowerCase() === 'th');
+
+      if (inThead || (allTh && rawBodyRows.length === 0)) {
+        rawHeaderRows.push(rawCells);
       } else {
-        const cells = (tds.length > 0 ? tds : ths).map(td => (td.textContent || '').trim());
-        if (cells.length > 0) {
-          rows.push(cells);
-        }
+        rawBodyRows.push(rawCells);
       }
     }
 
     // If still no headers but rows exist, promote first row to headers
-    if (headers.length === 0 && rows.length > 0) {
-      headers.push(...rows.shift());
+    if (rawHeaderRows.length === 0 && rawBodyRows.length > 0) {
+      rawHeaderRows.push(rawBodyRows.shift());
     }
 
+    const flatHeaders = rawHeaderRows.length > 0
+      ? rawHeaderRows[rawHeaderRows.length - 1].map(c => c.text)
+      : [];
+    const flatRows = rawBodyRows.map(r => r.map(c => c.text));
+
+    const hasSpans = rawHeaderRows.length > 1 ||
+      rawHeaderRows.some(r => r.some(c => c.rowSpan > 1 || c.colSpan > 1)) ||
+      rawBodyRows.some(r => r.some(c => c.rowSpan > 1 || c.colSpan > 1));
+
     const tableCaption = caption || (tableEl.querySelector && tableEl.querySelector('caption')?.textContent?.trim()) || '';
-    return createTableBlock(headers, rows, tableCaption);
+
+    if (hasSpans) {
+      return createTableBlock(flatHeaders, flatRows, tableCaption, {
+        headerRows: rawHeaderRows,
+        rawRows: rawBodyRows
+      });
+    }
+    return createTableBlock(flatHeaders, flatRows, tableCaption);
   }
 
   /**
-   * Parses an HTML list element into ListBlock.
+   * Parses an HTML list element into ListBlock, preserving nested sub-lists.
    * @param {Element} listEl
    * @returns {import('../../engine/export/types.js').ListBlock}
    */
   static parseList(listEl) {
     const isOrdered = listEl.tagName.toLowerCase() === 'ol';
     const items = [];
-    const lis = listEl.querySelectorAll(':scope > li, li');
-    for (const li of lis) {
-      const txt = (li.textContent || '').trim();
-      if (txt) items.push(txt);
+
+    let lis = Array.from(listEl.children || []).filter(c => c.tagName?.toLowerCase() === 'li');
+    if (lis.length === 0 && typeof listEl.querySelectorAll === 'function') {
+      try {
+        lis = Array.from(listEl.querySelectorAll(':scope > li') || []);
+      } catch (_) {
+        lis = Array.from(listEl.querySelectorAll('li') || []);
+      }
     }
+
+    for (const li of lis) {
+      const subLists = Array.from(li.children || []).filter(c => {
+        const t = c.tagName ? c.tagName.toLowerCase() : '';
+        return t === 'ul' || t === 'ol';
+      });
+
+      if (subLists.length === 0) {
+        const txt = (li.textContent || '').trim();
+        if (txt) items.push(txt);
+        continue;
+      }
+
+      // Extract own text without nested sublist text
+      let ownText;
+      if (typeof li.cloneNode === 'function') {
+        const liClone = li.cloneNode(true);
+        const cloneSubLists = Array.from(liClone.children || []).filter(c => {
+          const t = c.tagName ? c.tagName.toLowerCase() : '';
+          return t === 'ul' || t === 'ol';
+        });
+        for (const sl of cloneSubLists) {
+          sl.remove?.();
+        }
+        ownText = (liClone.textContent || '').trim();
+        // Fallback for simple mocks where clone.textContent is static and remove() didn't subtract child text
+        const fullText = (li.textContent || '').trim();
+        if (ownText === fullText && subLists.length > 0) {
+          let stripped = fullText;
+          for (const sl of subLists) {
+            const subTxt = (sl.textContent || '').trim();
+            if (subTxt) stripped = stripped.replace(subTxt, '').trim();
+          }
+          ownText = stripped;
+        }
+      } else {
+        ownText = (li.textContent || '').trim();
+      }
+
+      const parsedSubs = subLists.map(sl => this.parseList(sl)).filter(s => s.items.length > 0);
+      if (parsedSubs.length === 1) {
+        items.push({
+          text: ownText,
+          ordered: parsedSubs[0].ordered,
+          items: parsedSubs[0].items
+        });
+      } else if (parsedSubs.length > 1) {
+        const merged = [];
+        for (const sub of parsedSubs) {
+          merged.push(...sub.items);
+        }
+        items.push({
+          text: ownText,
+          ordered: parsedSubs[0].ordered,
+          items: merged
+        });
+      } else if (ownText) {
+        items.push(ownText);
+      }
+    }
+
     return createListBlock(items, isOrdered);
+  }
+
+  /**
+   * Extracts artifact title and URL from an artifact DOM node.
+   * @param {Element} el
+   * @returns {import('../../engine/export/types.js').ArtifactBlock}
+   */
+  static parseArtifact(el) {
+    const titleEl = el.querySelector?.('[data-testid*="artifact-title"], [class*="artifact-title"], h1, h2, h3, h4, .font-medium, .font-semibold, strong');
+    const title = (
+      el.getAttribute?.('data-artifact-title') ||
+      el.getAttribute?.('aria-label') ||
+      titleEl?.textContent ||
+      ''
+    ).trim();
+    const linkEl = el.tagName?.toLowerCase() === 'a' ? el : el.querySelector?.('a[href]');
+    const url = (
+      el.getAttribute?.('data-artifact-url') ||
+      el.getAttribute?.('data-url') ||
+      linkEl?.getAttribute?.('href') ||
+      ''
+    ).trim();
+    return createArtifactBlock(title, url);
   }
 
   /**
    * Parses an element into an array of structured Block objects.
    * @param {Element} rootElement
+   * @param {Object} [options]
    * @returns {import('../../engine/export/types.js').Block[]}
    */
-  static parseElement(rootElement) {
+  static parseElement(rootElement, options = {}) {
     if (!rootElement) return [];
-    const cleaned = this.cleanElement(rootElement);
+    const isRoot = !options._isCleaned;
+    const citations = options._citations || [];
+    const cleaned = isRoot ? this.cleanElement(rootElement) : rootElement;
+    if (isRoot) {
+      this.extractCitations(cleaned, citations);
+      this.normalizeMathNodes(cleaned);
+    }
+
     const blocks = [];
     let lastHeading = '';
 
@@ -7907,6 +8920,8 @@ class DOMBlockParser {
 
     for (const child of children) {
       const tag = child.tagName ? child.tagName.toLowerCase() : '';
+      const testId = child.getAttribute?.('data-testid') || '';
+      const cls = typeof child.className === 'string' ? child.className : '';
 
       // 1. Headings (H1 to H6)
       if (/^h[1-6]$/.test(tag)) {
@@ -7921,7 +8936,7 @@ class DOMBlockParser {
 
       // 2. Code blocks (<pre>)
       if (tag === 'pre') {
-        const codeEl = child.querySelector('code');
+        const codeEl = child.querySelector?.('code') || null;
         const lang = this.extractLanguage(child, codeEl);
         const codeText = (codeEl || child).textContent || '';
         blocks.push(createCodeBlock(codeText, lang));
@@ -7929,12 +8944,9 @@ class DOMBlockParser {
       }
 
       // 3. Tables (<table>)
-      if (tag === 'table' || child.querySelector('table')) {
-        const tableEl = tag === 'table' ? child : child.querySelector('table');
-        if (tableEl) {
-          blocks.push(this.parseTable(tableEl, lastHeading));
-          continue;
-        }
+      if (tag === 'table') {
+        blocks.push(this.parseTable(child, lastHeading));
+        continue;
       }
 
       // 4. Lists (<ol>, <ul>)
@@ -7950,35 +8962,55 @@ class DOMBlockParser {
         continue;
       }
 
-      // 6. Attachments & Files
-      if (child.getAttribute('data-testid')?.includes('attachment') || child.classList?.contains('attachment')) {
+      // 6. Images (<img>)
+      if (tag === 'img') {
+        const src = child.getAttribute?.('src') || '';
+        const alt = child.getAttribute?.('alt') || '';
+        if (src || alt) {
+          blocks.push(createImageBlock(src, alt));
+        }
+        continue;
+      }
+
+      // 7. Attachments & Files
+      if (testId.includes('attachment') || child.classList?.contains?.('attachment')) {
         const name = (child.textContent || '').trim() || 'Attachment';
         blocks.push(createAttachmentBlock(name));
         continue;
       }
 
-      // 7. Unknown / Unsupported Custom Widgets (Canvas, SVG chart, Artifact embed, iframe)
+      // 8. Claude Artifacts
+      if (testId.includes('artifact') || cls.includes('artifact')) {
+        blocks.push(this.parseArtifact(child));
+        continue;
+      }
+
+      // 9. Unknown / Unsupported Custom Widgets (Canvas, iframe, explicit unsupported)
       if (
         tag === 'canvas' ||
         tag === 'iframe' ||
-        child.querySelector('canvas, iframe') ||
-        child.getAttribute('data-testid')?.includes('artifact') ||
-        child.className?.includes?.('artifact') ||
-        child.className?.includes?.('unsupported')
+        child.querySelector?.('canvas, iframe') ||
+        cls.includes('unsupported')
       ) {
-        const summary = child.getAttribute('data-testid') || child.className || tag || 'Interactive widget';
+        const summary = testId || cls || tag || 'Interactive widget';
         blocks.push(createUnknownBlock(`Interactive widget: ${summary}`, tag, (child.textContent || '').slice(0, 200)));
         continue;
       }
 
-      // 8. Paragraphs (<p>) or generic text wrappers
-      if (tag === 'p' || tag === 'div' || tag === 'span') {
-        // If it contains nested blocks, inspect them
-        if (child.querySelector('pre, table, ol, ul, blockquote, h1, h2, h3, h4, h5, h6')) {
-          blocks.push(...this.parseElement(child));
+      // 10. Generic containers or paragraphs (<p>, <div>, <span>, <section>, <article>)
+      if (tag === 'p' || tag === 'div' || tag === 'span' || tag === 'section' || tag === 'article') {
+        if (child !== cleaned && child.querySelector?.('pre, table, ol, ul, blockquote, h1, h2, h3, h4, h5, h6, img, [data-testid*="artifact"], [class*="artifact"]')) {
+          blocks.push(...this.parseElement(child, { _isCleaned: true, _citations: citations }));
         } else {
           const text = (child.textContent || '').trim();
-          if (text) blocks.push(createParagraphBlock(text));
+          if (text) {
+            const displayMatch = text.match(/^\$\$([\s\S]+)\$\$$/);
+            if (displayMatch) {
+              blocks.push(createMathBlock(displayMatch[1].trim(), true));
+            } else {
+              blocks.push(createParagraphBlock(text));
+            }
+          }
         }
         continue;
       }
@@ -7986,11 +9018,142 @@ class DOMBlockParser {
       // Fallback for any other node with text
       const fallbackText = (child.textContent || '').trim();
       if (fallbackText) {
-        blocks.push(createParagraphBlock(fallbackText));
+        const displayMatch = fallbackText.match(/^\$\$([\s\S]+)\$\$$/);
+        if (displayMatch) {
+          blocks.push(createMathBlock(displayMatch[1].trim(), true));
+        } else {
+          blocks.push(createParagraphBlock(fallbackText));
+        }
+      }
+    }
+
+    if (isRoot && citations.length > 0) {
+      for (const c of citations) {
+        blocks.push(createFootnoteBlock(c.number, c.title, c.url));
       }
     }
 
     return blocks;
+  }
+
+  /**
+   * Extracts a full structured ConversationExportData from ChatGPT, Gemini, or Claude DOM.
+   * @param {Document|Element} doc
+   * @param {Object} [options]
+   * @param {'ChatGPT'|'Gemini'|'Claude'} [options.provider]
+   * @param {string|null} [options.model]
+   * @param {string} [options.title]
+   * @param {'api'|'dom'} [options.source='dom']
+   * @param {boolean} [options.isPartial]
+   * @param {string|null} [options.conversationId]
+   * @returns {import('../../engine/export/types.js').ConversationExportData & { isPartial?: boolean }}
+   */
+  static parseConversationDom(doc, options = {}) {
+    const provider = options.provider || 'ChatGPT';
+    const messages = [];
+
+    if (doc && typeof doc.querySelectorAll === 'function') {
+      if (provider === 'Gemini') {
+        const nodes = Array.from(doc.querySelectorAll('user-query, model-response') || []);
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          const role = String(el.tagName).toLowerCase() === 'user-query' ? 'user' : 'assistant';
+          const contentEl = role === 'user'
+            ? (el.querySelector?.('.query-text') || el)
+            : (el.querySelector?.('message-content') || el.querySelector?.('.model-response-text') || el.querySelector?.('.message-content') || el);
+          const blocks = this.parseElement(contentEl);
+          if (blocks.length > 0) {
+            messages.push(createMessage({
+              id: `gemini-dom-${i}-${role}`,
+              role,
+              createdAt: null,
+              blocks,
+              isStreaming: false
+            }));
+          }
+        }
+      } else if (provider === 'ChatGPT') {
+        const strategies = [
+          "[data-message-author-role='user'], [data-message-author-role='assistant']",
+          "[data-testid^='conversation-turn-']",
+          'article',
+          '.conversation-turn'
+        ];
+        let bestTurns = [];
+        for (const sel of strategies) {
+          let found;
+          try {
+            found = Array.from(doc.querySelectorAll(sel) || []);
+          } catch (_) {
+            found = [];
+          }
+          const matchedSet = new Set(found);
+          const top = found.filter(el => {
+            let p = el.parentElement;
+            while (p && p !== doc) {
+              if (matchedSet.has(p)) return false;
+              p = p.parentElement;
+            }
+            return true;
+          });
+          if (top.length > bestTurns.length) {
+            bestTurns = top;
+          }
+        }
+
+        for (let i = 0; i < bestTurns.length; i++) {
+          const turnEl = bestTurns[i];
+          const innerRoleEl = turnEl.querySelector?.('[data-message-author-role]');
+          const roleAttr = turnEl.getAttribute?.('data-message-author-role') ||
+            turnEl.getAttribute?.('data-turn') ||
+            innerRoleEl?.getAttribute?.('data-message-author-role');
+          const role = (roleAttr === 'user' || roleAttr === 'assistant')
+            ? roleAttr
+            : (turnEl.querySelector?.('[data-testid="user-message"]') ? 'user' : 'assistant');
+
+          const contentEl = turnEl.querySelector?.('.markdown') ||
+            turnEl.querySelector?.('.whitespace-pre-wrap') ||
+            turnEl.querySelector?.('div[class*="prose"]') ||
+            turnEl;
+
+          const blocks = this.parseElement(contentEl);
+          if (blocks.length === 0) continue;
+
+          const idEl = turnEl.getAttribute?.('data-message-id') ? turnEl : turnEl.querySelector?.('[data-message-id]');
+          const id = idEl?.getAttribute?.('data-message-id') ||
+            turnEl.getAttribute?.('data-testid') ||
+            turnEl.getAttribute?.('id') ||
+            `chatgpt-dom-${i}-${role}`;
+          const isStreaming = Boolean(
+            turnEl.classList?.contains?.('result-streaming') ||
+            turnEl.querySelector?.('.result-streaming')
+          );
+
+          messages.push(createMessage({
+            id,
+            role,
+            createdAt: null,
+            blocks,
+            isStreaming
+          }));
+        }
+      }
+    }
+
+    const result = createConversationExportData({
+      conversationId: options.conversationId || null,
+      title: options.title || `${provider} Conversation`,
+      provider,
+      model: options.model || null,
+      source: options.source === 'api' ? 'api' : 'dom',
+      exportedAt: Date.now(),
+      messages
+    });
+
+    if (typeof options.isPartial === 'boolean') {
+      result.isPartial = options.isPartial;
+    }
+    return result;
   }
 }
 
@@ -8187,27 +9350,22 @@ class ClaudeMessageParser {
       // 1. Content blocks
       if (Array.isArray(m.content) && m.content.length > 0) {
         for (const part of m.content) {
-          if (part.type === 'text' && part.text) {
-            blocks.push(...parseMarkdownBlocks(part.text));
-          } else if (part.type === 'tool_use') {
-            blocks.push(createUnknownBlock(
-              `Tool call: ${part.name || 'tool'}`,
-              'tool_use',
-              JSON.stringify(part.input ?? {})
-            ));
-          } else if (part.type === 'tool_result') {
-            const content = Array.isArray(part.content)
-              ? part.content.map(x => x.text || '').join('\n')
-              : String(part.content ?? '');
-            if (content) {
-              blocks.push(createParagraphBlock(`[Tool Output]:\n${content}`));
-            }
-          } else if (part.type === 'thinking') {
-            // Internal thinking is skipped by backend in future turns;
-            // if present in leaf, tag as collapsible thought or skip
+          const partType = String(part?.type || '').toLowerCase();
+          const partName = String(part?.name || '').toLowerCase();
+          if (
+            partType === 'tool_use' ||
+            partType === 'tool_result' ||
+            partType === 'thinking' ||
+            partType.includes('memory') ||
+            partName.includes('memory')
+          ) {
             continue;
+          }
+          if (part.type === 'text' && part.text) {
+            if (part.source === 'memory') continue;
+            blocks.push(...parseMarkdownBlocks(part.text));
           } else {
-            // Any other block type: NEVER silently drop!
+            // Any other non-tool block type: NEVER silently drop!
             blocks.push(createUnknownBlock(
               `Unsupported block type: ${part.type || 'unknown'}`,
               part.type,
@@ -8222,6 +9380,9 @@ class ClaudeMessageParser {
       // 2. Attachments
       const attachments = m.attachments || [];
       for (const a of attachments) {
+        if (String(a?.file_type || '').toLowerCase() === 'memory' || a?.source === 'memory') {
+          continue;
+        }
         blocks.push(createAttachmentBlock(
           a.file_name || 'attachment',
           a.extracted_content || '',
@@ -8232,6 +9393,9 @@ class ClaudeMessageParser {
       // 3. Stored files
       const storedFiles = [...(m.files || []), ...(m.files_v2 || [])];
       for (const f of storedFiles) {
+        if (String(f?.file_kind || '').toLowerCase() === 'memory' || f?.source === 'memory') {
+          continue;
+        }
         blocks.push(createAttachmentBlock(
           f.file_name || 'file',
           '',
@@ -9050,7 +10214,13 @@ const STYLES = `
   /* Glance Strip & Detail Drawer */
   .glance-container {
     display: flex; flex-direction: column; width: 100%; max-width: 100%;
-    margin: 0; box-sizing: border-box; position: relative; z-index: 25;
+    margin: 0; padding-bottom: 6px; box-sizing: border-box; position: relative; z-index: 25;
+    background: var(--acm-composer-bg, var(--bg));
+  }
+  .glance-container::before {
+    content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 16px;
+    background: linear-gradient(to top, var(--acm-composer-bg, var(--bg)), transparent);
+    pointer-events: none;
   }
 
   .detail-drawer {
@@ -9087,39 +10257,59 @@ const STYLES = `
   .dev-view[hidden] { display: none; }
   .sec-title { font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
 
-  /* Claude compact single-row usage monitor */
-  .strip-claude .strip-box {
-    min-height: 24px; padding: 2px 8px; gap: 6px; border-radius: 0;
+  /* Compact single-row usage monitor (Claude & Gemini) */
+  .strip-claude .strip-box,
+  .strip-gemini .strip-box {
+    min-height: 28px; padding: 4px 10px; gap: 6px; border-radius: 0;
   }
-  .strip-claude .strip-main-row { gap: 10px; }
-  .strip-claude .strip-top { gap: 10px; flex-wrap: nowrap; }
-  .strip-claude .strip-rows { gap: 10px; flex-wrap: nowrap; }
-  .strip-claude .strip-weekly-wrap {
+  .strip-claude .strip-main-row,
+  .strip-gemini .strip-main-row { gap: 10px; }
+  .strip-claude .strip-top,
+  .strip-gemini .strip-top { gap: 10px; flex-wrap: nowrap; }
+  .strip-claude .strip-rows,
+  .strip-gemini .strip-rows { gap: 10px; flex-wrap: nowrap; }
+  .strip-claude .strip-weekly-wrap,
+  .strip-gemini .strip-weekly-wrap {
     margin-left: 0; padding-left: 10px; border-left: 1px solid var(--border);
   }
-  .strip-claude .strip-bottom-right {
+  .strip-claude .strip-bottom-right,
+  .strip-gemini .strip-bottom-right {
     gap: 6px; padding-left: 10px; border-left: 1px solid var(--border); flex: none;
   }
-  .strip-claude .u-row { gap: 6px; font-size: 11px; }
-  .strip-claude .u-label { font-size: 10.5px; color: var(--muted); font-weight: 500; }
-  .strip-claude .u-bar-track { width: 46px; height: 4px; }
-  .strip-claude .u-pct { font-size: 11px; font-weight: 600; color: var(--text); }
-  .strip-claude .u-pct.ok { color: var(--text); }
-  .strip-claude .u-pct.warn { color: var(--warn-text); }
-  .strip-claude .u-pct.danger { color: var(--danger); }
-  .strip-claude .u-pct.neutral { color: var(--muted); }
-  .strip-claude .u-time-hr { color: var(--text); font-weight: 600; }
-  .strip-claude .u-time-min { color: var(--muted); font-weight: 400; }
-  .strip-claude .u-time-clock { color: var(--muted); font-size: 10.5px; }
-  .strip-claude .ctx-msgs { font-size: 10.5px; color: var(--text); font-weight: 500; }
-  .strip-claude .ctx-pct { font-size: 11px; font-weight: 600; color: var(--text); }
+  .strip-claude .u-row,
+  .strip-gemini .u-row { gap: 6px; font-size: 11px; }
+  .strip-claude .u-label,
+  .strip-gemini .u-label { font-size: 10.5px; color: var(--muted); font-weight: 500; }
+  .strip-claude .u-bar-track,
+  .strip-gemini .u-bar-track { width: 46px; height: 4px; }
+  .strip-claude .u-pct,
+  .strip-gemini .u-pct { font-size: 11px; font-weight: 600; color: var(--text); }
+  .strip-claude .u-pct.ok,
+  .strip-gemini .u-pct.ok { color: var(--text); }
+  .strip-claude .u-pct.warn,
+  .strip-gemini .u-pct.warn { color: var(--warn-text); }
+  .strip-claude .u-pct.danger,
+  .strip-gemini .u-pct.danger { color: var(--danger); }
+  .strip-claude .u-pct.neutral,
+  .strip-gemini .u-pct.neutral { color: var(--muted); }
+  .strip-claude .u-time-hr,
+  .strip-gemini .u-time-hr { color: var(--text); font-weight: 600; }
+  .strip-claude .u-time-min,
+  .strip-gemini .u-time-min { color: var(--muted); font-weight: 400; }
+  .strip-claude .u-time-clock,
+  .strip-gemini .u-time-clock { color: var(--muted); font-size: 10.5px; }
+  .strip-claude .ctx-msgs,
+  .strip-gemini .ctx-msgs { font-size: 10.5px; color: var(--text); font-weight: 500; }
+  .strip-claude .ctx-pct,
+  .strip-gemini .ctx-pct { font-size: 11px; font-weight: 600; color: var(--text); }
 
-  /* Strip Box (Usage Panel) - Visually transparent, flush with composer, no borders or shadows */
+  /* Strip Box (Usage Panel) - Opaque native platform background, flush with composer */
   .strip-box {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between;
-    width: 100%; min-height: 24px; padding: 2px 8px;
-    background: transparent;
+    width: 100%; min-height: 28px; padding: 4px 10px;
+    background: var(--acm-composer-bg, var(--bg));
     border: none;
+    border-top: 1px solid var(--border);
     border-radius: 0;
     box-shadow: none;
     user-select: none; box-sizing: border-box; color: var(--acm-composer-text, var(--text));
@@ -10491,7 +11681,9 @@ class StripComponent {
 
     const isChatGPT = data.provider === 'ChatGPT';
     const isClaude = data.provider === 'Claude';
+    const isGemini = data.provider === 'Gemini';
     this.root.classList.toggle('strip-claude', isClaude);
+    this.root.classList.toggle('strip-gemini', isGemini);
 
     // -------------------------------------------------------------------------
     // 1. Render Top Row: Session and Weekly limit bars (Claude & Gemini)
@@ -10650,10 +11842,6 @@ class StripComponent {
           setText(this.ctxMsgs, `~${data.msgsLeft} msgs left`);
           show(this.ctxMsgs, true);
         }
-      } else if (data.provider === 'Gemini') {
-        const note = data.rightNote ? ` (${data.rightNote})` : '';
-        setText(this.ctxMsgs, `N/A msgs left${note}`);
-        show(this.ctxMsgs, true);
       } else if (data.rightNote) {
         setText(this.ctxMsgs, data.rightNote);
         show(this.ctxMsgs, true);
@@ -10940,12 +12128,14 @@ class StripComponent {
   /**
  * Context Monitor - Export Dialog Component
  *
- * Modal dialog for exporting conversations to Markdown, PDF (Print preview), or Excel (.xlsx).
+ * Modal dialog for exporting conversations to Markdown (.md), Word (.docx),
+ * PDF (.pdf), or Excel (.xlsx).
  * Features:
  * - Shadow DOM or direct DOM container mounting with high z-index.
- * - Format selection: Markdown (.md), PDF via print, Excel (.xlsx).
+ * - Format selection: Markdown (.md), Word (.docx), PDF (.pdf), Excel (.xlsx).
  * - Automatic source indicator ("Authoritative API" vs "Page Text (DOM Fallback)").
- * - Visible warning count for unsupported blocks.
+ * - Visible warning count for unsupported blocks and selector health issues.
+ * - Lazy-loading of vendor libraries (docx.mjs, pdfmake + vfs_fonts) on demand.
  * - Dynamic disablement of Excel option if 0 tables exist in the chat.
  * - Keyboard accessible (Esc to close, Tab navigation).
  */
@@ -10955,6 +12145,28 @@ class StripComponent {
 
 
 
+
+
+
+async function defaultLoadDocx() {
+  if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
+    return import(chrome.runtime.getURL('assets/vendor/docx.mjs'));
+  }
+  throw new Error('DOCX exporter is unavailable outside the extension environment.');
+}
+
+async function defaultLoadPdfMake() {
+  if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
+    await import(chrome.runtime.getURL('assets/vendor/pdfmake.min.js'));
+    await import(chrome.runtime.getURL('assets/vendor/vfs_fonts.js'));
+    const pdfMake = globalThis.pdfMake;
+    if (!pdfMake) {
+      throw new Error('pdfMake failed to initialize.');
+    }
+    return { pdfMake, vfsFonts: globalThis.vfs || null };
+  }
+  throw new Error('PDF exporter is unavailable outside the extension environment.');
+}
 
 /**
  * Triggers browser download of a content payload.
@@ -11003,13 +12215,21 @@ class ExportDialog {
    * @param {Array<{ sheetName: string, headers: string[], rows: any[][] }>} [options.tables]
    * @param {string} [options.defaultFormat='markdown']
    * @param {Function} [options.onClose]
+   * @param {Function} [options.loadDocx]
+   * @param {Function} [options.loadPdfMake]
    */
-  constructor({ data, tables = null, defaultFormat = 'markdown', onClose = null }) {
+  constructor({ data, tables = null, defaultFormat = 'markdown', onClose = null, loadDocx = null, loadPdfMake = null }) {
     this.data = data || { messages: [] };
     this.tables = Array.isArray(tables) ? tables : toTables(this.data);
-    this.selectedFormat = ['markdown', 'pdf', 'excel'].includes(defaultFormat) ? defaultFormat : 'markdown';
+    this.selectedFormat = ['markdown', 'docx', 'pdf', 'excel'].includes(defaultFormat) ? defaultFormat : 'markdown';
     this.onClose = onClose;
+    this._loadDocx = typeof loadDocx === 'function' ? loadDocx : () => defaultLoadDocx();
+    this._loadPdfMake = typeof loadPdfMake === 'function' ? loadPdfMake : () => defaultLoadPdfMake();
     this.container = null;
+    this._bodyEl = null;
+    this._exportBtn = null;
+    this._cancelBtn = null;
+    this._noticeEl = null;
 
     // If default was excel but no tables, fallback to markdown
     if (this.selectedFormat === 'excel' && this.tables.length === 0) {
@@ -11058,6 +12278,19 @@ class ExportDialog {
     // Body
     const body = document.createElement('div');
     body.style.cssText = 'padding:20px;';
+    this._bodyEl = body;
+
+    // Selector health warning banner (non-blocking)
+    const sh = this.data.selectorHealth;
+    const missingReq = Array.isArray(sh?.missingRequired) ? sh.missingRequired : [];
+    if (sh?.status === 'BROKEN' || missingReq.length > 0) {
+      const shBanner = document.createElement('div');
+      shBanner.className = 'asp-selector-warning cm-warn-banner warn';
+      shBanner.style.cssText = 'margin-bottom:14px;padding:8px 11px;border-radius:7px;font-size:12px;line-height:1.4;color:#92400e;border:1px solid rgba(245, 158, 11, 0.4);background:rgba(245, 158, 11, 0.08);';
+      const detail = missingReq.length > 0 ? `missing selectors: ${missingReq.join(', ')}` : 'status: BROKEN';
+      shBanner.textContent = `⚠️ Page selectors may be outdated (${detail}). Exported content may be incomplete, but you can still proceed.`;
+      body.appendChild(shBanner);
+    }
 
     // Summary Box
     const summary = document.createElement('div');
@@ -11121,9 +12354,15 @@ class ExportDialog {
         disabled: false
       },
       {
+        id: 'docx',
+        title: 'Word (.docx)',
+        desc: 'Formatted Microsoft Word document with headings, code, and tables',
+        disabled: false
+      },
+      {
         id: 'pdf',
-        title: 'PDF (Print Preview)',
-        desc: 'Opens printable layout with clean page breaks and print button',
+        title: 'PDF (.pdf)',
+        desc: 'Portable document formatted for reading and sharing',
         disabled: false
       },
       {
@@ -11175,6 +12414,13 @@ class ExportDialog {
     });
     body.appendChild(formatList);
 
+    // Non-blocking status/warning notice area (e.g. PDF replacedChars or export errors)
+    const noticeEl = document.createElement('div');
+    noticeEl.className = 'asp-export-notice';
+    noticeEl.style.cssText = 'display:none;margin-bottom:14px;padding:8px 11px;border-radius:7px;font-size:12px;line-height:1.4;color:#92400e;border:1px solid rgba(245, 158, 11, 0.4);background:rgba(245, 158, 11, 0.08);';
+    this._noticeEl = noticeEl;
+    body.appendChild(noticeEl);
+
     // Footer Actions
     const footer = document.createElement('div');
     footer.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;border-top:1px solid #e2e8f0;padding-top:16px;';
@@ -11185,6 +12431,7 @@ class ExportDialog {
     cancelBtn.style.cssText = 'background:#ffffff;border:1px solid #cbd5e1;color:#475569;border-radius:6px;padding:8px 16px;font-size:13.5px;font-weight:500;cursor:pointer;';
     cancelBtn.textContent = 'Cancel';
     cancelBtn.addEventListener('click', () => this.close());
+    this._cancelBtn = cancelBtn;
 
     const exportBtn = document.createElement('button');
     exportBtn.type = 'button';
@@ -11192,6 +12439,7 @@ class ExportDialog {
     exportBtn.style.cssText = 'background:#2563eb;border:none;color:#ffffff;border-radius:6px;padding:8px 18px;font-size:13.5px;font-weight:500;cursor:pointer;';
     exportBtn.textContent = 'Export';
     exportBtn.addEventListener('click', () => this.executeExport());
+    this._exportBtn = exportBtn;
 
     footer.appendChild(cancelBtn);
     footer.appendChild(exportBtn);
@@ -11204,54 +12452,75 @@ class ExportDialog {
   }
 
   /**
-   * Performs the file export according to the selected format and triggers download.
+   * Displays a non-blocking notice/warning in the dialog.
+   * @param {string} message
+   * @param {string} [extraClass='']
    */
-  executeExport() {
-    const slug = slugifyTitle(this.data.title || 'chat-export');
-
-    if (this.selectedFormat === 'markdown') {
-      const md = toMarkdown(this.data);
-      downloadFile(md, `${slug}.md`, 'text/markdown;charset=utf-8');
-    } else if (this.selectedFormat === 'pdf') {
-      const html = toPrintHtml(this.data);
-      this._openPrintTab(html, slug);
-    } else if (this.selectedFormat === 'excel') {
-      const xlsx = toExcel(this.data, this.tables);
-      downloadFile(xlsx, `${slug}.xlsx`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    }
-
-    this.close();
+  _showNotice(message, extraClass = '') {
+    if (!this._noticeEl) return;
+    this._noticeEl.className = extraClass ? `asp-export-notice ${extraClass}` : 'asp-export-notice';
+    this._noticeEl.textContent = message;
+    this._noticeEl.style.display = 'block';
   }
 
-  _openPrintTab(html, slug) {
-    const fallback = (reason) => {
-      console.warn(`[AI Context Monitor] Print tab unavailable (${reason}); downloading HTML fallback.`);
-      downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
-    };
-    const send = typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function'
-      ? chrome.runtime.sendMessage.bind(chrome.runtime)
-      : null;
-    if (send) {
-      try {
-        send({ type: 'OPEN_EXPORT_TAB', payload: { html } }, (res) => {
-          const lastErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
-          if (lastErr || !res?.success) {
-            fallback(lastErr?.message || res?.error || 'tab open failed');
-          }
-        });
-      } catch (err) {
-        fallback(err?.message || 'sendMessage threw');
-      }
-      return;
+  /**
+   * Performs the file export according to the selected format and triggers download.
+   */
+  async executeExport() {
+    const extMap = { markdown: 'md', docx: 'docx', pdf: 'pdf', excel: 'xlsx' };
+    const ext = extMap[this.selectedFormat] || 'md';
+    const filename = formatExportFilename({
+      provider: this.data.provider,
+      title: this.data.title,
+      exportedAt: this.data.exportedAt,
+      ext
+    });
+
+    if (this._exportBtn) {
+      this._exportBtn.disabled = true;
+      this._exportBtn.textContent = 'Exporting…';
     }
-    const win = window.open('', '_blank', 'noopener,noreferrer');
-    if (win) {
-      win.document.open();
-      win.document.write(html);
-      win.document.close();
-      win.document.querySelector?.('.print-button')?.addEventListener?.('click', () => win.print?.());
-    } else {
-      fallback('popup blocked');
+
+    try {
+      if (this.selectedFormat === 'markdown') {
+        const md = toMarkdown(this.data);
+        downloadFile(md, filename, 'text/markdown;charset=utf-8');
+        this.close();
+      } else if (this.selectedFormat === 'docx') {
+        const docxLib = await this._loadDocx();
+        const bytes = await toDocx(this.data, docxLib);
+        downloadFile(bytes, filename, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+        this.close();
+      } else if (this.selectedFormat === 'pdf') {
+        const pdfLibs = await this._loadPdfMake();
+        const result = await toPdf(this.data, pdfLibs);
+        downloadFile(result.bytes, filename, 'application/pdf');
+        if (result.replacedChars > 0) {
+          this._showNotice(
+            `⚠️ PDF exported, but ${result.replacedChars} unsupported character(s) were replaced with "?" (Roboto Latin font).`,
+            'asp-pdf-char-warning'
+          );
+          if (this._exportBtn) {
+            this._exportBtn.disabled = false;
+            this._exportBtn.textContent = 'Export';
+          }
+          if (this._cancelBtn) {
+            this._cancelBtn.textContent = 'Close';
+          }
+          return;
+        }
+        this.close();
+      } else if (this.selectedFormat === 'excel') {
+        const xlsx = toExcel(this.data, this.tables);
+        downloadFile(xlsx, filename, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        this.close();
+      }
+    } catch (err) {
+      this._showNotice(`⚠️ Export failed: ${err?.message || String(err)}`, 'asp-export-error');
+      if (this._exportBtn) {
+        this._exportBtn.disabled = false;
+        this._exportBtn.textContent = 'Export';
+      }
     }
   }
 
@@ -11979,6 +13248,7 @@ function getAdapterForProvider(providerName) {
 
 
 
+
 const DEFAULT_POS = { context: { side: 'right', dx: 16, yFromBottom: 96 }, capsule: { side: 'right', dx: 16, yFromBottom: 52 } };
 const WIDGET_CSS = `
   .root.w { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
@@ -12146,6 +13416,18 @@ class Widgets {
         } else if (typeof document !== 'undefined') {
           exportData = ClaudeMessageParser.parseFromDom(document);
         }
+      } else if ((this.adapter.provider === 'ChatGPT' || this.adapter.provider === 'Gemini') && typeof document !== 'undefined') {
+        const isApiSource = this.vm?.source === 'Full conversation (API)' || this.vm?.source === 'authoritative' || this.vm?.source === 'api';
+        const domExport = DOMBlockParser.parseConversationDom(document, {
+          provider: this.adapter.provider,
+          model: this.vm?.model || 'Unknown',
+          title: document.title || `${this.adapter.provider} Conversation`,
+          source: isApiSource ? 'api' : 'dom',
+          isPartial: Boolean(this.vm?.isLowerBound)
+        });
+        if (domExport.messages.length > 0) {
+          exportData = domExport;
+        }
       }
       if (!exportData) {
         const rawMsgs = Array.isArray(this.vm?.messages) ? this.vm.messages : [];
@@ -12168,6 +13450,9 @@ class Widgets {
       if (exportData && !exportData.evidenceType) {
         exportData.evidenceType = this.vm?.usageEvidenceType || 'OBSERVED';
       }
+      if (exportData && !exportData.selectorHealth && this.vm?.selectorHealth) {
+        exportData.selectorHealth = this.vm.selectorHealth;
+      }
       const dialog = new ExportDialog({
         data: exportData,
         defaultFormat: this.settings?.export?.defaultFormat || 'markdown'
@@ -12180,7 +13465,12 @@ class Widgets {
 
   _syncComposerTheme(anchor, input) {
     if (!this.glance?.host || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return;
+    const ancestorCandidates = [];
+    for (let el = anchor?.parentElement; el && el !== document.documentElement; el = el.parentElement) {
+      ancestorCandidates.push(el);
+    }
     const bgCandidates = [
+      ...ancestorCandidates,
       document.querySelector?.('main'),
       document.querySelector?.('[role="main"]'),
       document.body,
@@ -12196,20 +13486,23 @@ class Widgets {
       document.body
     ].filter(Boolean);
 
-    const isOpaqueBg = (raw) => {
-      if (!raw || raw === 'transparent' || raw === 'rgba(0, 0, 0, 0)') return false;
+    const toOpaqueBg = (raw) => {
+      if (!raw || raw === 'transparent' || raw === 'rgba(0, 0, 0, 0)') return null;
       const rgba = String(raw).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-      if (rgba) return rgba[4] === undefined || Number(rgba[4]) > 0.15;
-      if (/\/\s*0(?:\.0+)?\s*\)/.test(String(raw))) return false;
-      return true;
+      if (rgba) {
+        if (rgba[4] !== undefined && Number(rgba[4]) <= 0.15) return null;
+        return `rgb(${rgba[1]}, ${rgba[2]}, ${rgba[3]})`;
+      }
+      if (/\/\s*0(?:\.0+)?\s*\)/.test(String(raw))) return null;
+      return String(raw);
     };
 
     let bg = null;
     for (const el of bgCandidates) {
       try {
-        const rawBg = window.getComputedStyle(el)?.backgroundColor;
-        if (isOpaqueBg(rawBg)) {
-          bg = rawBg;
+        const opaqueBg = toOpaqueBg(window.getComputedStyle(el)?.backgroundColor);
+        if (opaqueBg) {
+          bg = opaqueBg;
           break;
         }
       } catch (_) {}
@@ -12469,6 +13762,13 @@ class Widgets {
     if (this.glance.host) {
       this.glance.host.classList.toggle('light', !dark);
       this.glance.host.classList.toggle('dark', dark);
+    }
+
+    const now = Date.now();
+    if (now - (this._lastThemeSyncAt || 0) >= 2000) {
+      this._lastThemeSyncAt = now;
+      const input = this.adapter?.findInput?.(document) || null;
+      this._syncComposerTheme(this.glance.host, input);
     }
 
     const glanceDisplay = s.widgets.context.enabled && this.loaded && this._routeVisible ? '' : 'none';
@@ -16931,6 +18231,7 @@ function providerForHost(hostname) {
 
 
 
+
 const API_TTL_MS = 60000; // Saved copy stays fresh for a minute; a reply finishing re-reads it at once
 const EMPTY_RETRY_MS = 3000; // A saved copy with no turns yet (brand-new chat) is read again this soon
 const API_BACKOFF_MS = 15000; // After a failed read, wait before trying again (Refresh skips this)
@@ -17255,6 +18556,17 @@ class ProviderCoordinator {
         exportData.isPartial = true;
         exportData.authoritativeTurnCount = this._api?.result?.visibleTurns ?? null;
       }
+    } else if ((this.provider.name === 'ChatGPT' || this.provider.name === 'Gemini') && typeof document !== 'undefined') {
+      const domExport = DOMBlockParser.parseConversationDom(document, {
+        provider: this.provider.name,
+        model: this._lastViewState?.model || this.latestState?.modelRaw || 'Unknown',
+        title: document.title || `${this.provider.name} Conversation`,
+        source: this._api?.result ? 'api' : 'dom',
+        isPartial: !this._api?.result
+      });
+      if (domExport.messages.length > 0) {
+        exportData = domExport;
+      }
     }
     if (!exportData) {
       const rawMsgs = Array.isArray(this._lastViewState?.messages)
@@ -17266,7 +18578,7 @@ class ProviderCoordinator {
         model: this._lastViewState?.model || this.latestState?.modelRaw || 'Unknown',
         source: this._api?.result ? 'api' : 'dom',
         isPartial: !this._api?.result,
-        evidenceType: this._lastViewState?.usageEvidenceType || (this._api?.result ? 'OBSERVED' : 'OBSERVED'),
+        evidenceType: this._lastViewState?.usageEvidenceType || 'OBSERVED',
         exportedAt: Date.now(),
         messages: rawMsgs.map((m, i) => ({
           id: m.id || `msg-${i}`,

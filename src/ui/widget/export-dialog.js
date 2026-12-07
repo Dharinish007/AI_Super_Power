@@ -1,21 +1,45 @@
 /**
  * Context Monitor - Export Dialog Component
  *
- * Modal dialog for exporting conversations to Markdown, PDF (Print preview), or Excel (.xlsx).
+ * Modal dialog for exporting conversations to Markdown (.md), Word (.docx),
+ * PDF (.pdf), or Excel (.xlsx).
  * Features:
  * - Shadow DOM or direct DOM container mounting with high z-index.
- * - Format selection: Markdown (.md), PDF via print, Excel (.xlsx).
+ * - Format selection: Markdown (.md), Word (.docx), PDF (.pdf), Excel (.xlsx).
  * - Automatic source indicator ("Authoritative API" vs "Page Text (DOM Fallback)").
- * - Visible warning count for unsupported blocks.
+ * - Visible warning count for unsupported blocks and selector health issues.
+ * - Lazy-loading of vendor libraries (docx.mjs, pdfmake + vfs_fonts) on demand.
  * - Dynamic disablement of Excel option if 0 tables exist in the chat.
  * - Keyboard accessible (Esc to close, Tab navigation).
  */
 
 import { toMarkdown } from '../../engine/export/markdown-exporter.js';
-import { toPrintHtml } from '../../engine/export/print-html-exporter.js';
 import { toExcel } from '../../engine/export/excel-writer.js';
 import { toTables } from '../../engine/export/table-extractor.js';
+import { toDocx } from '../../engine/export/docx-exporter.js';
+import { toPdf } from '../../engine/export/pdf-exporter.js';
+import { formatExportFilename } from '../../engine/export/filename.js';
 import { resolveExportMeta } from '../../engine/export/types.js';
+
+async function defaultLoadDocx() {
+  if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
+    return import(chrome.runtime.getURL('assets/vendor/docx.mjs'));
+  }
+  throw new Error('DOCX exporter is unavailable outside the extension environment.');
+}
+
+async function defaultLoadPdfMake() {
+  if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
+    await import(chrome.runtime.getURL('assets/vendor/pdfmake.min.js'));
+    await import(chrome.runtime.getURL('assets/vendor/vfs_fonts.js'));
+    const pdfMake = globalThis.pdfMake;
+    if (!pdfMake) {
+      throw new Error('pdfMake failed to initialize.');
+    }
+    return { pdfMake, vfsFonts: globalThis.vfs || null };
+  }
+  throw new Error('PDF exporter is unavailable outside the extension environment.');
+}
 
 /**
  * Triggers browser download of a content payload.
@@ -64,13 +88,21 @@ export class ExportDialog {
    * @param {Array<{ sheetName: string, headers: string[], rows: any[][] }>} [options.tables]
    * @param {string} [options.defaultFormat='markdown']
    * @param {Function} [options.onClose]
+   * @param {Function} [options.loadDocx]
+   * @param {Function} [options.loadPdfMake]
    */
-  constructor({ data, tables = null, defaultFormat = 'markdown', onClose = null }) {
+  constructor({ data, tables = null, defaultFormat = 'markdown', onClose = null, loadDocx = null, loadPdfMake = null }) {
     this.data = data || { messages: [] };
     this.tables = Array.isArray(tables) ? tables : toTables(this.data);
-    this.selectedFormat = ['markdown', 'pdf', 'excel'].includes(defaultFormat) ? defaultFormat : 'markdown';
+    this.selectedFormat = ['markdown', 'docx', 'pdf', 'excel'].includes(defaultFormat) ? defaultFormat : 'markdown';
     this.onClose = onClose;
+    this._loadDocx = typeof loadDocx === 'function' ? loadDocx : () => defaultLoadDocx();
+    this._loadPdfMake = typeof loadPdfMake === 'function' ? loadPdfMake : () => defaultLoadPdfMake();
     this.container = null;
+    this._bodyEl = null;
+    this._exportBtn = null;
+    this._cancelBtn = null;
+    this._noticeEl = null;
 
     // If default was excel but no tables, fallback to markdown
     if (this.selectedFormat === 'excel' && this.tables.length === 0) {
@@ -119,6 +151,19 @@ export class ExportDialog {
     // Body
     const body = document.createElement('div');
     body.style.cssText = 'padding:20px;';
+    this._bodyEl = body;
+
+    // Selector health warning banner (non-blocking)
+    const sh = this.data.selectorHealth;
+    const missingReq = Array.isArray(sh?.missingRequired) ? sh.missingRequired : [];
+    if (sh?.status === 'BROKEN' || missingReq.length > 0) {
+      const shBanner = document.createElement('div');
+      shBanner.className = 'asp-selector-warning cm-warn-banner warn';
+      shBanner.style.cssText = 'margin-bottom:14px;padding:8px 11px;border-radius:7px;font-size:12px;line-height:1.4;color:#92400e;border:1px solid rgba(245, 158, 11, 0.4);background:rgba(245, 158, 11, 0.08);';
+      const detail = missingReq.length > 0 ? `missing selectors: ${missingReq.join(', ')}` : 'status: BROKEN';
+      shBanner.textContent = `⚠️ Page selectors may be outdated (${detail}). Exported content may be incomplete, but you can still proceed.`;
+      body.appendChild(shBanner);
+    }
 
     // Summary Box
     const summary = document.createElement('div');
@@ -182,9 +227,15 @@ export class ExportDialog {
         disabled: false
       },
       {
+        id: 'docx',
+        title: 'Word (.docx)',
+        desc: 'Formatted Microsoft Word document with headings, code, and tables',
+        disabled: false
+      },
+      {
         id: 'pdf',
-        title: 'PDF (Print Preview)',
-        desc: 'Opens printable layout with clean page breaks and print button',
+        title: 'PDF (.pdf)',
+        desc: 'Portable document formatted for reading and sharing',
         disabled: false
       },
       {
@@ -236,6 +287,13 @@ export class ExportDialog {
     });
     body.appendChild(formatList);
 
+    // Non-blocking status/warning notice area (e.g. PDF replacedChars or export errors)
+    const noticeEl = document.createElement('div');
+    noticeEl.className = 'asp-export-notice';
+    noticeEl.style.cssText = 'display:none;margin-bottom:14px;padding:8px 11px;border-radius:7px;font-size:12px;line-height:1.4;color:#92400e;border:1px solid rgba(245, 158, 11, 0.4);background:rgba(245, 158, 11, 0.08);';
+    this._noticeEl = noticeEl;
+    body.appendChild(noticeEl);
+
     // Footer Actions
     const footer = document.createElement('div');
     footer.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;border-top:1px solid #e2e8f0;padding-top:16px;';
@@ -246,6 +304,7 @@ export class ExportDialog {
     cancelBtn.style.cssText = 'background:#ffffff;border:1px solid #cbd5e1;color:#475569;border-radius:6px;padding:8px 16px;font-size:13.5px;font-weight:500;cursor:pointer;';
     cancelBtn.textContent = 'Cancel';
     cancelBtn.addEventListener('click', () => this.close());
+    this._cancelBtn = cancelBtn;
 
     const exportBtn = document.createElement('button');
     exportBtn.type = 'button';
@@ -253,6 +312,7 @@ export class ExportDialog {
     exportBtn.style.cssText = 'background:#2563eb;border:none;color:#ffffff;border-radius:6px;padding:8px 18px;font-size:13.5px;font-weight:500;cursor:pointer;';
     exportBtn.textContent = 'Export';
     exportBtn.addEventListener('click', () => this.executeExport());
+    this._exportBtn = exportBtn;
 
     footer.appendChild(cancelBtn);
     footer.appendChild(exportBtn);
@@ -265,54 +325,75 @@ export class ExportDialog {
   }
 
   /**
-   * Performs the file export according to the selected format and triggers download.
+   * Displays a non-blocking notice/warning in the dialog.
+   * @param {string} message
+   * @param {string} [extraClass='']
    */
-  executeExport() {
-    const slug = slugifyTitle(this.data.title || 'chat-export');
-
-    if (this.selectedFormat === 'markdown') {
-      const md = toMarkdown(this.data);
-      downloadFile(md, `${slug}.md`, 'text/markdown;charset=utf-8');
-    } else if (this.selectedFormat === 'pdf') {
-      const html = toPrintHtml(this.data);
-      this._openPrintTab(html, slug);
-    } else if (this.selectedFormat === 'excel') {
-      const xlsx = toExcel(this.data, this.tables);
-      downloadFile(xlsx, `${slug}.xlsx`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    }
-
-    this.close();
+  _showNotice(message, extraClass = '') {
+    if (!this._noticeEl) return;
+    this._noticeEl.className = extraClass ? `asp-export-notice ${extraClass}` : 'asp-export-notice';
+    this._noticeEl.textContent = message;
+    this._noticeEl.style.display = 'block';
   }
 
-  _openPrintTab(html, slug) {
-    const fallback = (reason) => {
-      console.warn(`[AI Context Monitor] Print tab unavailable (${reason}); downloading HTML fallback.`);
-      downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
-    };
-    const send = typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function'
-      ? chrome.runtime.sendMessage.bind(chrome.runtime)
-      : null;
-    if (send) {
-      try {
-        send({ type: 'OPEN_EXPORT_TAB', payload: { html } }, (res) => {
-          const lastErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
-          if (lastErr || !res?.success) {
-            fallback(lastErr?.message || res?.error || 'tab open failed');
-          }
-        });
-      } catch (err) {
-        fallback(err?.message || 'sendMessage threw');
-      }
-      return;
+  /**
+   * Performs the file export according to the selected format and triggers download.
+   */
+  async executeExport() {
+    const extMap = { markdown: 'md', docx: 'docx', pdf: 'pdf', excel: 'xlsx' };
+    const ext = extMap[this.selectedFormat] || 'md';
+    const filename = formatExportFilename({
+      provider: this.data.provider,
+      title: this.data.title,
+      exportedAt: this.data.exportedAt,
+      ext
+    });
+
+    if (this._exportBtn) {
+      this._exportBtn.disabled = true;
+      this._exportBtn.textContent = 'Exporting…';
     }
-    const win = window.open('', '_blank', 'noopener,noreferrer');
-    if (win) {
-      win.document.open();
-      win.document.write(html);
-      win.document.close();
-      win.document.querySelector?.('.print-button')?.addEventListener?.('click', () => win.print?.());
-    } else {
-      fallback('popup blocked');
+
+    try {
+      if (this.selectedFormat === 'markdown') {
+        const md = toMarkdown(this.data);
+        downloadFile(md, filename, 'text/markdown;charset=utf-8');
+        this.close();
+      } else if (this.selectedFormat === 'docx') {
+        const docxLib = await this._loadDocx();
+        const bytes = await toDocx(this.data, docxLib);
+        downloadFile(bytes, filename, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+        this.close();
+      } else if (this.selectedFormat === 'pdf') {
+        const pdfLibs = await this._loadPdfMake();
+        const result = await toPdf(this.data, pdfLibs);
+        downloadFile(result.bytes, filename, 'application/pdf');
+        if (result.replacedChars > 0) {
+          this._showNotice(
+            `⚠️ PDF exported, but ${result.replacedChars} unsupported character(s) were replaced with "?" (Roboto Latin font).`,
+            'asp-pdf-char-warning'
+          );
+          if (this._exportBtn) {
+            this._exportBtn.disabled = false;
+            this._exportBtn.textContent = 'Export';
+          }
+          if (this._cancelBtn) {
+            this._cancelBtn.textContent = 'Close';
+          }
+          return;
+        }
+        this.close();
+      } else if (this.selectedFormat === 'excel') {
+        const xlsx = toExcel(this.data, this.tables);
+        downloadFile(xlsx, filename, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        this.close();
+      }
+    } catch (err) {
+      this._showNotice(`⚠️ Export failed: ${err?.message || String(err)}`, 'asp-export-error');
+      if (this._exportBtn) {
+        this._exportBtn.disabled = false;
+        this._exportBtn.textContent = 'Export';
+      }
     }
   }
 

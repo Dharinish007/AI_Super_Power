@@ -21,6 +21,7 @@ import { conversationRef, diagnosticsSnapshot, limitEvidence, addIntelligence } 
 import { checkSelectorHealth } from './selector-health.js';
 import { ExportDialog } from '../../ui/widget/export-dialog.js';
 import { ClaudeMessageParser } from '../claude/claude-message-parser.js';
+import { DOMBlockParser } from '../claude/dom-block-parser.js';
 import { ClaudeNavRail } from '../../features/nav-rail/nav-rail.js';
 
 const API_TTL_MS = 60000; // Saved copy stays fresh for a minute; a reply finishing re-reads it at once
@@ -347,6 +348,17 @@ export class ProviderCoordinator {
         exportData.isPartial = true;
         exportData.authoritativeTurnCount = this._api?.result?.visibleTurns ?? null;
       }
+    } else if ((this.provider.name === 'ChatGPT' || this.provider.name === 'Gemini') && typeof document !== 'undefined') {
+      const domExport = DOMBlockParser.parseConversationDom(document, {
+        provider: this.provider.name,
+        model: this._lastViewState?.model || this.latestState?.modelRaw || 'Unknown',
+        title: document.title || `${this.provider.name} Conversation`,
+        source: this._api?.result ? 'api' : 'dom',
+        isPartial: !this._api?.result
+      });
+      if (domExport.messages.length > 0) {
+        exportData = domExport;
+      }
     }
     if (!exportData) {
       const rawMsgs = Array.isArray(this._lastViewState?.messages)
@@ -358,7 +370,7 @@ export class ProviderCoordinator {
         model: this._lastViewState?.model || this.latestState?.modelRaw || 'Unknown',
         source: this._api?.result ? 'api' : 'dom',
         isPartial: !this._api?.result,
-        evidenceType: this._lastViewState?.usageEvidenceType || (this._api?.result ? 'OBSERVED' : 'OBSERVED'),
+        evidenceType: this._lastViewState?.usageEvidenceType || 'OBSERVED',
         exportedAt: Date.now(),
         messages: rawMsgs.map((m, i) => ({
           id: m.id || `msg-${i}`,

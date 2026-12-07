@@ -27,7 +27,9 @@
   "bugs": "https://github.com/Dharinish007/ChatGPT-context-window/issues",
   "license": "MIT",
   "dependencies": {
-    "js-tiktoken": "1.0.21"
+    "docx": "^9.16.2",
+    "js-tiktoken": "1.0.21",
+    "pdfmake": "^0.3.16"
   },
   "engines": {
     "node": ">=22.2"

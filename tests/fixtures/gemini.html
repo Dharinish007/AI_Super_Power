@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- Synthetic fixture extensions for structured export testing -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -21,11 +22,38 @@
       <div class="query-text">
         Explain the difference between WebSockets and Server-Sent Events.
       </div>
+      <button aria-label="Copy prompt">Copy</button>
     </user-query>
     <model-response>
+      <model-thoughts>Internal chain of thought that should be stripped</model-thoughts>
       <div class="message-content">
-        <p><strong>WebSockets</strong> provide bidirectional, full-duplex communication over a single TCP connection.</p>
-        <p><strong>Server-Sent Events (SSE)</strong> provide unidirectional streaming from server to client over standard HTTP.</p>
+        <h3>Transport Comparison</h3>
+        <p>WebSockets provide bidirectional, full-duplex communication over a single TCP connection <source-footnote><a href="https://html.spec.whatwg.org/multipage/web-sockets.html" title="WHATWG WebSockets Spec">WHATWG</a></source-footnote>.</p>
+        <p>Throughput grows as <mjx-container data-tex="\frac{B}{L}">B/L</mjx-container> under steady load.</p>
+        <ul>
+          <li>WebSockets
+            <ul>
+              <li>Full-duplex</li>
+              <li>Binary and text frames</li>
+            </ul>
+          </li>
+          <li>Server-Sent Events (SSE)</li>
+        </ul>
+        <pre><code class="language-python">async def stream_events():
+    yield "data: ping\n\n"</code></pre>
+        <table>
+          <thead>
+            <tr><th>Protocol</th><th>Direction</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>WebSockets</td><td>Bidirectional</td></tr>
+            <tr><td>SSE</td><td>Server to Client</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="response-footer">
+        <button data-test-id="copy-button">Copy</button>
+        <button data-test-id="thumb-up">Good response</button>
       </div>
     </model-response>
   </main>

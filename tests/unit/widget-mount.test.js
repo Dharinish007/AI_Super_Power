@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { Widgets } from '../../src/ui/widget/widgets.js';
+import { STYLES } from '../../src/ui/shared/styles.js';
 
 function makeEl(tag, { id = '', classes = [], style = {}, parent = null } = {}) {
   const children = [];
@@ -164,6 +165,39 @@ export function runWidgetMountTests() {
       'Hidden (0x0) host should remount to the visible active composer'
     );
     assert.equal(host.nextElementSibling, activeForm);
+
+    // Strip CSS must use native background (--acm-composer-bg) instead of transparent
+    assert.ok(
+      STYLES.includes('background: var(--acm-composer-bg, var(--bg))') && !/\.strip-box\s*\{[^}]*background:\s*transparent/.test(STYLES),
+      '.strip-box must use opaque native platform background instead of transparent'
+    );
+    assert.ok(
+      STYLES.includes('.glance-container::before'),
+      '.glance-container::before should provide top fade separation above the context strip'
+    );
+
+    // _syncComposerTheme should normalize semi-transparent rgba() to solid rgb() and prefer ancestor dock bg
+    const cssProps = new Map();
+    host.style.setProperty = (k, v) => cssProps.set(k, v);
+    host.style.removeProperty = (k) => cssProps.delete(k);
+    const dockWrap = makeEl('div', { style: { backgroundColor: 'rgba(19, 19, 20, 0.88)' }, parent: scrollContainer });
+    const pill = makeEl('input-area-v2', { style: { backgroundColor: 'rgb(30, 31, 32)' }, parent: dockWrap });
+    const innerInput = makeEl('div', { parent: pill });
+    globalThis.window.getComputedStyle = (el) => ({
+      display: 'block',
+      flexDirection: 'column',
+      position: el?.style?.position || 'static',
+      borderRadius: '0px',
+      backgroundColor: el?.style?.backgroundColor || 'transparent',
+      color: 'rgb(227, 227, 227)'
+    });
+    fakeWidgets._syncComposerTheme = Widgets.prototype._syncComposerTheme;
+    fakeWidgets._syncComposerTheme(pill, innerInput);
+    assert.equal(
+      cssProps.get('--acm-composer-bg'),
+      'rgb(19, 19, 20)',
+      '_syncComposerTheme should resolve nearest ancestor background and normalize rgba() to opaque rgb()'
+    );
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDoc;

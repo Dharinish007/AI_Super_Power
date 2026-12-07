@@ -19,10 +19,16 @@ import {
   createListBlock,
   createBlockquoteBlock,
   createAttachmentBlock,
+  createImageBlock,
+  createFootnoteBlock,
+  createArtifactBlock,
+  createMathBlock,
   createUnknownBlock,
   createMessage,
   createConversationExportData
 } from '../../src/engine/export/types.js';
+import { formatExportFilename, sanitizeFilenameSlug } from '../../src/engine/export/filename.js';
+import { buildTableMatrix, matrixToMarkdown, matrixToCsv } from '../../src/engine/export/table-matrix.js';
 import { ClaudeMessageParser } from '../../src/providers/claude/claude-message-parser.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -115,6 +121,110 @@ export async function runMarkdownExporterTests() {
     const mdUnk = formatBlockToMarkdown(unk);
     assert('formatBlockToMarkdown produces visible warning blockquote for unknown blocks',
       mdUnk.includes('> ⚠️ **[Unsupported block: Interactive Canvas Graph]**') && mdUnk.includes('<canvas/>'));
+
+    // Nested list
+    const nestedUl = createListBlock([
+      { text: 'Parent A', items: ['Child A1', { text: 'Child A2', ordered: true, items: ['Grandchild 1', 'Grandchild 2'] }] },
+      'Parent B'
+    ], false);
+    const mdNestedUl = formatBlockToMarkdown(nestedUl);
+    assert('formatBlockToMarkdown formats nested list items with indentation',
+      mdNestedUl === '- Parent A\n  - Child A1\n  - Child A2\n    1. Grandchild 1\n    2. Grandchild 2\n- Parent B\n\n');
+
+    // Image block
+    const img = createImageBlock('https://example.com/chart.png', 'Architecture Diagram');
+    assert('formatBlockToMarkdown formats image block',
+      formatBlockToMarkdown(img) === '![Architecture Diagram](https://example.com/chart.png)\n\n');
+
+    // Math block (display & inline)
+    const mathDisplay = createMathBlock('E = mc^2', true);
+    const mathInline = createMathBlock('a^2 + b^2 = c^2', false);
+    assert('formatBlockToMarkdown formats display and inline math blocks',
+      formatBlockToMarkdown(mathDisplay) === '$$\nE = mc^2\n$$\n\n' &&
+      formatBlockToMarkdown(mathInline) === '$a^2 + b^2 = c^2$\n\n');
+
+    // Footnote block
+    const fn1 = createFootnoteBlock(1, 'Chrome Docs', 'https://developer.chrome.com');
+    const fn2 = createFootnoteBlock(2, 'Local Reference', '');
+    assert('formatBlockToMarkdown formats footnotes as numbered references',
+      formatBlockToMarkdown(fn1) === '[^1]: [Chrome Docs](https://developer.chrome.com)\n\n' &&
+      formatBlockToMarkdown(fn2) === '[^2]: Local Reference\n\n');
+
+    // Artifact placeholder
+    const artFull = createArtifactBlock('Sales Dashboard', 'https://claude.ai/artifacts/123');
+    const artEmpty = createArtifactBlock('', '');
+    assert('formatBlockToMarkdown formats artifact placeholders',
+      formatBlockToMarkdown(artFull).includes('Artifact: Sales Dashboard (https://claude.ai/artifacts/123)') &&
+      formatBlockToMarkdown(artEmpty).includes('Artifact (details unavailable)'));
+  }
+
+  // =========================================================================
+  // 2b. Filename Sanitizer & Table Matrix Tests
+  // =========================================================================
+  {
+    const ts = Date.UTC(2026, 11, 7, 8, 19); // 2026-12-07_0819
+    const fn = formatExportFilename({
+      provider: 'ChatGPT',
+      title: 'My <Test>: "File" / Name\\With?*   Spaces',
+      exportedAt: ts,
+      ext: '.md'
+    });
+    assert('formatExportFilename strips forbidden chars, collapses whitespace, lowercases slug',
+      fn === 'chatgpt_my-test-file-namewith-spaces_2026-12-07_0819.md');
+
+    const longFn = formatExportFilename({
+      provider: 'Claude',
+      title: 'This is an extraordinarily long conversation title that definitely exceeds the eighty character limit for filenames',
+      exportedAt: ts,
+      ext: 'xlsx'
+    });
+    assert('formatExportFilename caps total filename at 80 chars',
+      longFn.length <= 80 && longFn.startsWith('claude_') && longFn.endsWith('_2026-12-07_0819.xlsx'));
+
+    assert('sanitizeFilenameSlug handles empty/punctuation-only titles',
+      sanitizeFilenameSlug('???***') === 'export');
+
+    // Table matrix with multi-row headers (colSpan + rowSpan) and body rowSpan/colSpan
+    const spannedTable = createTableBlock(
+      ['Metric', 'Q1 - Jan', 'Q1 - Feb'],
+      [
+        [{ text: 'Latency', rowSpan: 2 }, '12ms', '10ms'],
+        ['15ms', '11ms'],
+        [{ text: 'Summary', colSpan: 2 }, 'OK']
+      ],
+      'Quarterly Metrics',
+      {
+        headerRows: [
+          [{ text: 'Metric', rowSpan: 2 }, { text: 'Q1', colSpan: 2 }],
+          ['Jan', 'Feb']
+        ]
+      }
+    );
+    const matrix = buildTableMatrix(spannedTable);
+    assert('buildTableMatrix flattens multi-row headers as Group - Column without repeating rowSpan',
+      matrix.headers[0] === 'Metric' &&
+      matrix.headers[1] === 'Q1 - Jan' &&
+      matrix.headers[2] === 'Q1 - Feb');
+    assert('buildTableMatrix repeats rowSpan and colSpan values into covered positions',
+      matrix.rows[0][0] === 'Latency' &&
+      matrix.rows[1][0] === 'Latency' &&
+      matrix.rows[1][1] === '15ms' &&
+      matrix.rows[2][0] === 'Summary' &&
+      matrix.rows[2][1] === 'Summary' &&
+      matrix.rows[2][2] === 'OK');
+
+    const mdMatrix = matrixToMarkdown(spannedTable);
+    assert('matrixToMarkdown renders flattened headers and expanded rows',
+      mdMatrix.includes('| Metric | Q1 - Jan | Q1 - Feb |') &&
+      mdMatrix.includes('| Latency | 15ms | 11ms |'));
+
+    const csvMatrix = matrixToCsv(spannedTable);
+    assert('matrixToCsv renders CSV from the same matrix',
+      csvMatrix.startsWith('Metric,Q1 - Jan,Q1 - Feb\nLatency,12ms,10ms\nLatency,15ms,11ms\nSummary,Summary,OK'));
+
+    const mdFromBlock = formatBlockToMarkdown(spannedTable);
+    assert('formatBlockToMarkdown uses table-matrix for spanned tables',
+      mdFromBlock.includes('| Metric | Q1 - Jan | Q1 - Feb |'));
   }
 
   // =========================================================================
@@ -223,4 +333,11 @@ export async function runMarkdownExporterTests() {
   }
 
   return { passed, failed };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  runMarkdownExporterTests().then(({ passed, failed }) => {
+    console.log(`\nMarkdown Exporter Tests: ${passed} passed, ${failed} failed`);
+    process.exit(failed > 0 ? 1 : 0);
+  });
 }

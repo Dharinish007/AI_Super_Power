@@ -2,10 +2,16 @@
  * Context Monitor - Export Dialog & UI Wiring Test Suite
  */
 
+import { pathToFileURL } from 'url';
+import * as docxLib from '../../assets/vendor/docx.mjs';
+import pdfMakeModule from 'pdfmake/build/pdfmake.js';
+import vfsFontsModule from 'pdfmake/build/vfs_fonts.js';
 import { slugifyTitle, ExportDialog } from '../../src/ui/widget/export-dialog.js';
 import { StripComponent } from '../../src/ui/widget/strip-component.js';
 import { createParagraphBlock, createUnknownBlock } from '../../src/engine/export/types.js';
-import { renderPendingExport, EXPORT_STORAGE_KEY } from '../../export/export.js';
+
+const pdfMake = pdfMakeModule?.default || pdfMakeModule;
+const vfsFonts = vfsFontsModule?.default || vfsFontsModule;
 
 // Minimal Mock DOM Node for headless testing of UI Dialog & StripComponent
 class MockElement {
@@ -184,13 +190,24 @@ export async function runExportDialogTests() {
       revokeObjectURL: () => {}
     };
 
-    // Test A: Chat without tables -> Excel disabled
+    // Mock download capture
+    const downloads = [];
+    const origAppend = mockBody.appendChild.bind(mockBody);
+    mockBody.appendChild = (child) => {
+      if (child.tagName === 'A' && child.download) {
+        downloads.push({ filename: child.download, href: child.href });
+      }
+      return origAppend(child);
+    };
+
+    // Test A: Chat without tables -> 4 formats rendered, Excel disabled
     {
       const chatWithoutTables = {
         title: 'Plain Chat',
         provider: 'Claude',
         model: 'Claude 3.5 Sonnet',
         source: 'api',
+        exportedAt: Date.UTC(2026, 11, 7, 14, 5),
         messages: [
           { role: 'user', blocks: [createParagraphBlock('Hello')] }
         ]
@@ -203,9 +220,13 @@ export async function runExportDialogTests() {
       assert('dialog selects markdown format by default when no tables', dialog.selectedFormat === 'markdown');
 
       const card = mockBody.children[0];
-      const excelOpt = card.querySelector('.asp-format-excel');
-      assert('excel option container exists in dialog', Boolean(excelOpt));
+      assert('all 4 format options are rendered (md, docx, pdf, excel)',
+        Boolean(card.querySelector('.asp-format-markdown')) &&
+        Boolean(card.querySelector('.asp-format-docx')) &&
+        Boolean(card.querySelector('.asp-format-pdf')) &&
+        Boolean(card.querySelector('.asp-format-excel')));
 
+      const excelOpt = card.querySelector('.asp-format-excel');
       const excelRadio = excelOpt?.querySelector('input');
       assert('excel radio is disabled when 0 tables exist', excelRadio?.disabled === true);
 
@@ -214,13 +235,14 @@ export async function runExportDialogTests() {
       assert('dialog.close removes container from body', mockBody.children.length === 0);
     }
 
-    // Test B: Chat with tables & unsupported items -> Excel enabled & warning rendered
+    // Test B: Chat with tables & unsupported items -> Excel enabled & warning rendered + filename format
     {
       const chatWithTables = {
-        title: 'Benchmark Review',
+        title: 'Benchmark: Review (v2)?',
         provider: 'Claude',
         model: 'Claude 3.5 Sonnet',
         source: 'dom',
+        exportedAt: Date.UTC(2026, 11, 7, 14, 5),
         messages: [
           {
             role: 'assistant',
@@ -251,8 +273,103 @@ export async function runExportDialogTests() {
       // Execution test
       let closed = false;
       dialog.onClose = () => { closed = true; };
-      dialog.executeExport();
+      const dlBefore = downloads.length;
+      await dialog.executeExport();
       assert('executeExport completes and invokes onClose callback', closed === true);
+      assert('excel export uses sanitized formatExportFilename',
+        downloads.length === dlBefore + 1 &&
+        downloads[downloads.length - 1].filename === 'claude_benchmark-review-(v2)_2026-12-07_1405.xlsx');
+    }
+
+    // Test B2: Markdown & DOCX export + filename format
+    {
+      const data = {
+        title: 'My Chat Title',
+        provider: 'ChatGPT',
+        model: 'gpt-4o',
+        source: 'api',
+        exportedAt: Date.UTC(2026, 11, 7, 9, 30),
+        messages: [
+          { role: 'user', blocks: [createParagraphBlock('Hello world')] }
+        ]
+      };
+
+      const mdDialog = new ExportDialog({ data, defaultFormat: 'markdown' });
+      mdDialog.open(mockBody);
+      await mdDialog.executeExport();
+      assert('markdown export uses formatExportFilename',
+        downloads[downloads.length - 1].filename === 'chatgpt_my-chat-title_2026-12-07_0930.md');
+
+      const docxDialog = new ExportDialog({
+        data,
+        defaultFormat: 'docx',
+        loadDocx: async () => docxLib
+      });
+      docxDialog.open(mockBody);
+      await docxDialog.executeExport();
+      assert('docx export uses formatExportFilename',
+        downloads[downloads.length - 1].filename === 'chatgpt_my-chat-title_2026-12-07_0930.docx');
+    }
+
+    // Test B3: Selector-missing warning (export still proceeds)
+    {
+      const brokenData = {
+        title: 'Broken Selectors Chat',
+        provider: 'Gemini',
+        model: 'gemini-2.5-pro',
+        source: 'dom',
+        exportedAt: Date.UTC(2026, 11, 7, 10, 0),
+        selectorHealth: {
+          status: 'BROKEN',
+          missingRequired: ['turnContainer', 'userMessage']
+        },
+        messages: [
+          { role: 'user', blocks: [createParagraphBlock('Fallback text')] }
+        ]
+      };
+
+      const dialog = new ExportDialog({ data: brokenData, defaultFormat: 'markdown' });
+      dialog.open(mockBody);
+      const shWarning = dialog.container?.querySelector('.asp-selector-warning');
+      assert('selector health warning banner is displayed when status is BROKEN',
+        Boolean(shWarning) && shWarning.textContent.includes('turnContainer'));
+
+      const dlBefore = downloads.length;
+      await dialog.executeExport();
+      assert('export still proceeds when selectorHealth is BROKEN',
+        downloads.length === dlBefore + 1 &&
+        downloads[downloads.length - 1].filename === 'gemini_broken-selectors-chat_2026-12-07_1000.md');
+    }
+
+    // Test B4: PDF export with replacedChars > 0 shows non-blocking warning
+    {
+      const emojiData = {
+        title: 'Emoji PDF Chat',
+        provider: 'Claude',
+        model: 'claude-3-7-sonnet',
+        source: 'api',
+        exportedAt: Date.UTC(2026, 11, 7, 11, 15),
+        messages: [
+          { role: 'assistant', blocks: [createParagraphBlock('Status: 🚀🎉')] }
+        ]
+      };
+
+      const dialog = new ExportDialog({
+        data: emojiData,
+        defaultFormat: 'pdf',
+        loadPdfMake: async () => ({ pdfMake, vfsFonts })
+      });
+      dialog.open(mockBody);
+      const dlBefore = downloads.length;
+      await dialog.executeExport();
+
+      const pdfWarning = dialog.container?.querySelector('.asp-pdf-char-warning');
+      assert('pdf export downloads file even when replacedChars > 0',
+        downloads.length === dlBefore + 1 &&
+        downloads[downloads.length - 1].filename === 'claude_emoji-pdf-chat_2026-12-07_1115.pdf');
+      assert('pdf replacedChars > 0 displays non-blocking warning note',
+        Boolean(pdfWarning) && pdfWarning.style.display === 'block' && pdfWarning.textContent.includes('2 unsupported character(s)'));
+      dialog.close();
     }
 
     // Test C: StripComponent drawer Export button wiring
@@ -274,229 +391,6 @@ export async function runExportDialogTests() {
       assert('clicking dExport button triggers onExportClick callback', exportClicked === true);
     }
 
-    // Test D: Claude PDF handoff via chrome.storage.session + export/export.js
-    {
-      const sessionMap = new Map();
-      const mockSessionStorage = {
-        async set(obj) {
-          for (const [k, v] of Object.entries(obj)) sessionMap.set(k, v);
-        },
-        async get(key) {
-          return { [key]: sessionMap.get(key) };
-        },
-        async remove(key) {
-          sessionMap.delete(key);
-        }
-      };
-
-      let sentMessage = null;
-      const origChrome = globalThis.chrome;
-      globalThis.chrome = {
-        runtime: {
-          sendMessage(msg, cb) {
-            sentMessage = msg;
-            mockSessionStorage.set({ [EXPORT_STORAGE_KEY]: { html: msg.payload.html, createdAt: Date.now() } })
-              .then(() => cb?.({ success: true }));
-          }
-        }
-      };
-
-      const claudeData = {
-        title: 'Claude Export Test',
-        provider: 'Claude',
-        model: 'claude-sonnet-5',
-        source: 'api',
-        messages: [{ role: 'user', blocks: [createParagraphBlock('Hello Claude')] }]
-      };
-      const claudeDialog = new ExportDialog({ data: claudeData, defaultFormat: 'pdf' });
-      claudeDialog.executeExport();
-      await new Promise((r) => setTimeout(r, 10));
-
-      assert('Claude PDF export sends OPEN_EXPORT_TAB and stores HTML in session key',
-        sentMessage?.type === 'OPEN_EXPORT_TAB' &&
-        typeof sentMessage?.payload?.html === 'string' &&
-        sentMessage.payload.html.includes('Hello Claude') &&
-        !sentMessage.payload.html.includes('onclick="window.print()"') &&
-        sessionMap.has(EXPORT_STORAGE_KEY)
-      );
-
-      let printed = false;
-      const printBtn = new MockElement('button');
-      printBtn.classList.add('print-button');
-      const exportDoc = {
-        title: '',
-        head: new MockElement('head'),
-        body: new MockElement('body'),
-        getElementById: () => null,
-        querySelector: (sel) => (sel === '.print-button' ? printBtn : null),
-        importNode: (n) => n
-      };
-      const exportWin = {
-        print() { printed = true; },
-        DOMParser: class {
-          parseFromString(_html) {
-            return {
-              title: 'Claude Export Test',
-              head: { querySelectorAll: () => [new MockElement('style')] },
-              body: { childNodes: [new MockElement('main')] }
-            };
-          }
-        }
-      };
-
-      const renderRes = await renderPendingExport({
-        storage: mockSessionStorage,
-        doc: exportDoc,
-        win: exportWin
-      });
-      printBtn.dispatchEvent({ type: 'click' });
-
-      assert('export.js reads session key, renders HTML, clears key, and binds print button',
-        renderRes.ok === true &&
-        !sessionMap.has(EXPORT_STORAGE_KEY) &&
-        exportDoc.title === 'Claude Export Test' &&
-        printed === true
-      );
-
-      // Fallback to HTML download when chrome.runtime.sendMessage fails
-      let downloaded = false;
-      const prevCreate = globalThis.document.createElement;
-      globalThis.document.createElement = (tag) => {
-        const node = prevCreate(tag);
-        if (tag === 'a') node.click = () => { downloaded = true; };
-        return node;
-      };
-      globalThis.chrome = {
-        runtime: {
-          lastError: { message: 'tab blocked' },
-          sendMessage(_msg, cb) { cb?.(null); }
-        }
-      };
-      const fallbackDialog = new ExportDialog({ data: claudeData, defaultFormat: 'pdf' });
-      fallbackDialog.executeExport();
-      assert('Claude PDF export falls back to HTML download when tab handoff fails', downloaded === true);
-
-      // Escape test on Claude Print HTML route
-      sentMessage = null;
-      globalThis.chrome = {
-        runtime: {
-          sendMessage(msg, cb) {
-            sentMessage = msg;
-            mockSessionStorage.set({ [EXPORT_STORAGE_KEY]: { html: msg.payload.html, createdAt: Date.now() } })
-              .then(() => cb?.({ success: true }));
-          }
-        }
-      };
-      const claudeXssDialog = new ExportDialog({
-        data: {
-          title: '<script>alert("xss-title")</script>',
-          provider: 'Claude',
-          model: '<img src=x onerror=alert(1)>',
-          source: 'api',
-          messages: [{ role: 'user', blocks: [createParagraphBlock('"><svg onload=alert(2)>')] }]
-        },
-        defaultFormat: 'pdf'
-      });
-      claudeXssDialog.executeExport();
-      await new Promise((r) => setTimeout(r, 10));
-      const claudeHtml = sentMessage?.payload?.html || '';
-      assert('Claude Print HTML route escapes XSS payloads in title, model, and message body',
-        claudeHtml.includes('&lt;script&gt;alert(&quot;xss-title&quot;)&lt;/script&gt;') &&
-        claudeHtml.includes('&lt;img src=x onerror=alert(1)&gt;') &&
-        claudeHtml.includes('&quot;&gt;&lt;svg onload=alert(2)&gt;') &&
-        !claudeHtml.includes('<script>alert(') &&
-        !claudeHtml.includes('<img src=x') &&
-        !claudeHtml.includes('<svg onload='));
-
-      globalThis.chrome = origChrome;
-    }
-
-    // Test E: ChatGPT / Gemini Print HTML route escapes XSS payloads
-    {
-      const writtenHtml = [];
-      const prevOpen = globalThis.window.open;
-      globalThis.window.open = () => ({
-        document: {
-          open() {},
-          write(html) { writtenHtml.push(html); },
-          close() {}
-        }
-      });
-
-      for (const provider of ['ChatGPT', 'Gemini']) {
-        const dialog = new ExportDialog({
-          data: {
-            title: `<script>alert("${provider}")</script>`,
-            provider,
-            model: '<b onmouseover=alert(1)>Model</b>',
-            source: 'dom',
-            messages: [{ role: 'assistant', blocks: [createParagraphBlock('<img src=x onerror=alert(9)>')] }]
-          },
-          defaultFormat: 'pdf'
-        });
-        dialog.executeExport();
-      }
-      globalThis.window.open = prevOpen;
-
-      assert('ChatGPT and Gemini Print HTML routes write escaped HTML without raw XSS tags',
-        writtenHtml.length === 2 &&
-        writtenHtml[0].includes('&lt;script&gt;alert(&quot;ChatGPT&quot;)&lt;/script&gt;') &&
-        writtenHtml[1].includes('&lt;script&gt;alert(&quot;Gemini&quot;)&lt;/script&gt;') &&
-        writtenHtml.every(h =>
-          h.includes('&lt;b onmouseover=alert(1)&gt;Model&lt;/b&gt;') &&
-          h.includes('&lt;img src=x onerror=alert(9)&gt;') &&
-          !h.includes('<script>alert(') &&
-          !h.includes('<img src=x')
-        ));
-    }
-
-    // Test F: ChatGPT/Gemini PDF export uses OPEN_EXPORT_TAB when extension runtime is available + ?id= isolation
-    {
-      const sentMsgs = [];
-      const origChrome = globalThis.chrome;
-      globalThis.chrome = {
-        runtime: {
-          sendMessage(msg, cb) {
-            sentMsgs.push(msg);
-            cb?.({ success: true });
-          }
-        }
-      };
-      const cgDialog = new ExportDialog({
-        data: { title: 'CG PDF', provider: 'ChatGPT', model: 'gpt-4o', source: 'api', messages: [{ role: 'user', blocks: [createParagraphBlock('Hi')] }] },
-        defaultFormat: 'pdf'
-      });
-      cgDialog.executeExport();
-      globalThis.chrome = origChrome;
-      assert('ChatGPT PDF export uses OPEN_EXPORT_TAB when runtime is available',
-        sentMsgs.length === 1 && sentMsgs[0].type === 'OPEN_EXPORT_TAB');
-
-      // Per-id storage key isolation in export.js
-      const isoMap = new Map([
-        [`${EXPORT_STORAGE_KEY}:abc`, { html: '<html><body><p>One</p></body></html>', createdAt: Date.now() }],
-        [`${EXPORT_STORAGE_KEY}:xyz`, { html: '<html><body><p>Two</p></body></html>', createdAt: Date.now() }]
-      ]);
-      const isoStorage = {
-        async get(k) { return { [k]: isoMap.get(k) }; },
-        async remove(k) { isoMap.delete(k); }
-      };
-      const isoDoc = {
-        title: '', head: new MockElement('head'), body: new MockElement('body'),
-        getElementById: () => null, querySelector: () => null, importNode: (n) => n
-      };
-      const isoWin = {
-        location: { search: '?id=abc' },
-        DOMParser: class {
-          parseFromString() {
-            return { title: 'Iso', head: { querySelectorAll: () => [] }, body: { childNodes: [new MockElement('p')] } };
-          }
-        }
-      };
-      const resIso = await renderPendingExport({ storage: isoStorage, doc: isoDoc, win: isoWin });
-      assert('export.js isolates concurrent exports via ?id= query param',
-        resIso.ok === true && !isoMap.has(`${EXPORT_STORAGE_KEY}:abc`) && isoMap.has(`${EXPORT_STORAGE_KEY}:xyz`));
-    }
-
   } finally {
     globalThis.document = origDoc;
     globalThis.window = origWin;
@@ -504,4 +398,11 @@ export async function runExportDialogTests() {
   }
 
   return { passed, failed };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runExportDialogTests().then(({ passed, failed }) => {
+    console.log(`\nExport Dialog Tests: ${passed} passed, ${failed} failed`);
+    if (failed > 0) process.exit(1);
+  });
 }

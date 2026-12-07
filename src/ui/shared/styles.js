@@ -190,7 +190,13 @@ export const STYLES = `
   /* Glance Strip & Detail Drawer */
   .glance-container {
     display: flex; flex-direction: column; width: 100%; max-width: 100%;
-    margin: 0; box-sizing: border-box; position: relative; z-index: 25;
+    margin: 0; padding-bottom: 6px; box-sizing: border-box; position: relative; z-index: 25;
+    background: var(--acm-composer-bg, var(--bg));
+  }
+  .glance-container::before {
+    content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 16px;
+    background: linear-gradient(to top, var(--acm-composer-bg, var(--bg)), transparent);
+    pointer-events: none;
   }
 
   .detail-drawer {
@@ -227,39 +233,59 @@ export const STYLES = `
   .dev-view[hidden] { display: none; }
   .sec-title { font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
 
-  /* Claude compact single-row usage monitor */
-  .strip-claude .strip-box {
-    min-height: 24px; padding: 2px 8px; gap: 6px; border-radius: 0;
+  /* Compact single-row usage monitor (Claude & Gemini) */
+  .strip-claude .strip-box,
+  .strip-gemini .strip-box {
+    min-height: 28px; padding: 4px 10px; gap: 6px; border-radius: 0;
   }
-  .strip-claude .strip-main-row { gap: 10px; }
-  .strip-claude .strip-top { gap: 10px; flex-wrap: nowrap; }
-  .strip-claude .strip-rows { gap: 10px; flex-wrap: nowrap; }
-  .strip-claude .strip-weekly-wrap {
+  .strip-claude .strip-main-row,
+  .strip-gemini .strip-main-row { gap: 10px; }
+  .strip-claude .strip-top,
+  .strip-gemini .strip-top { gap: 10px; flex-wrap: nowrap; }
+  .strip-claude .strip-rows,
+  .strip-gemini .strip-rows { gap: 10px; flex-wrap: nowrap; }
+  .strip-claude .strip-weekly-wrap,
+  .strip-gemini .strip-weekly-wrap {
     margin-left: 0; padding-left: 10px; border-left: 1px solid var(--border);
   }
-  .strip-claude .strip-bottom-right {
+  .strip-claude .strip-bottom-right,
+  .strip-gemini .strip-bottom-right {
     gap: 6px; padding-left: 10px; border-left: 1px solid var(--border); flex: none;
   }
-  .strip-claude .u-row { gap: 6px; font-size: 11px; }
-  .strip-claude .u-label { font-size: 10.5px; color: var(--muted); font-weight: 500; }
-  .strip-claude .u-bar-track { width: 46px; height: 4px; }
-  .strip-claude .u-pct { font-size: 11px; font-weight: 600; color: var(--text); }
-  .strip-claude .u-pct.ok { color: var(--text); }
-  .strip-claude .u-pct.warn { color: var(--warn-text); }
-  .strip-claude .u-pct.danger { color: var(--danger); }
-  .strip-claude .u-pct.neutral { color: var(--muted); }
-  .strip-claude .u-time-hr { color: var(--text); font-weight: 600; }
-  .strip-claude .u-time-min { color: var(--muted); font-weight: 400; }
-  .strip-claude .u-time-clock { color: var(--muted); font-size: 10.5px; }
-  .strip-claude .ctx-msgs { font-size: 10.5px; color: var(--text); font-weight: 500; }
-  .strip-claude .ctx-pct { font-size: 11px; font-weight: 600; color: var(--text); }
+  .strip-claude .u-row,
+  .strip-gemini .u-row { gap: 6px; font-size: 11px; }
+  .strip-claude .u-label,
+  .strip-gemini .u-label { font-size: 10.5px; color: var(--muted); font-weight: 500; }
+  .strip-claude .u-bar-track,
+  .strip-gemini .u-bar-track { width: 46px; height: 4px; }
+  .strip-claude .u-pct,
+  .strip-gemini .u-pct { font-size: 11px; font-weight: 600; color: var(--text); }
+  .strip-claude .u-pct.ok,
+  .strip-gemini .u-pct.ok { color: var(--text); }
+  .strip-claude .u-pct.warn,
+  .strip-gemini .u-pct.warn { color: var(--warn-text); }
+  .strip-claude .u-pct.danger,
+  .strip-gemini .u-pct.danger { color: var(--danger); }
+  .strip-claude .u-pct.neutral,
+  .strip-gemini .u-pct.neutral { color: var(--muted); }
+  .strip-claude .u-time-hr,
+  .strip-gemini .u-time-hr { color: var(--text); font-weight: 600; }
+  .strip-claude .u-time-min,
+  .strip-gemini .u-time-min { color: var(--muted); font-weight: 400; }
+  .strip-claude .u-time-clock,
+  .strip-gemini .u-time-clock { color: var(--muted); font-size: 10.5px; }
+  .strip-claude .ctx-msgs,
+  .strip-gemini .ctx-msgs { font-size: 10.5px; color: var(--text); font-weight: 500; }
+  .strip-claude .ctx-pct,
+  .strip-gemini .ctx-pct { font-size: 11px; font-weight: 600; color: var(--text); }
 
-  /* Strip Box (Usage Panel) - Visually transparent, flush with composer, no borders or shadows */
+  /* Strip Box (Usage Panel) - Opaque native platform background, flush with composer */
   .strip-box {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between;
-    width: 100%; min-height: 24px; padding: 2px 8px;
-    background: transparent;
+    width: 100%; min-height: 28px; padding: 4px 10px;
+    background: var(--acm-composer-bg, var(--bg));
     border: none;
+    border-top: 1px solid var(--border);
     border-radius: 0;
     box-shadow: none;
     user-select: none; box-sizing: border-box; color: var(--acm-composer-text, var(--text));

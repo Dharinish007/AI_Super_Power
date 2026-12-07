@@ -236,6 +236,8 @@ export async function runStripComponentTests() {
     });
 
     assert('Gemini: msgsLeft is null, right note shows resets in 2h 10m', comp.ctxMsgs.textContent.includes('resets in 2h 10m'));
+    assert('Gemini: omits redundant N/A msgs left prefix', !comp.ctxMsgs.textContent.includes('N/A msgs left'));
+    assert('Gemini: applies compact strip-gemini class', comp.root.classList.contains('strip-gemini'));
     assert('Gemini: usage row does not display heavy note', !comp.stripLeft.textContent.includes('Heavy tasks use more'));
 
     // 4. ChatGPT: Compact Usage button on left (shows details on click), colored context circle with percent on right

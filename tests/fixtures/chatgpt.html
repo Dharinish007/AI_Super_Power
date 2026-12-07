@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- Synthetic fixture extensions for structured export testing -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -13,10 +14,41 @@
   <main>
     <article data-testid="conversation-turn-1" data-message-author-role="user">
       <div class="whitespace-pre-wrap">How do service workers work in Manifest V3?</div>
+      <button data-testid="copy-turn-action-button">Copy</button>
     </article>
     <article data-testid="conversation-turn-2" data-message-author-role="assistant">
       <div class="markdown prose">
-        <p>In Manifest V3, background scripts are replaced by ephemeral Service Workers.</p>
+        <h2>Manifest V3 Architecture</h2>
+        <p>In Manifest V3, background scripts are replaced by ephemeral Service Workers <a data-testid="webpage-citation-pill" href="https://developer.chrome.com/docs/extensions/mv3/service_workers/" title="Chrome MV3 Service Workers">developer.chrome.com</a>.</p>
+        <p>Latency scales as <span class="katex"><span class="katex-mathml"><math><semantics><mrow><mi>O</mi><mo stretchy="false">(</mo><mi>n</mi><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">O(n)</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">O(n)</span></span>.</p>
+        <div class="katex-display"><span class="katex"><span class="katex-mathml"><math display="block"><semantics><mrow><mi>T</mi><mo>=</mo><msub><mi>t</mi><mn>0</mn></msub><mo>+</mo><mi>k</mi><mi>n</mi></mrow><annotation encoding="application/x-tex">T = t_0 + k n</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">T = t0 + kn</span></span></div>
+        <ul>
+          <li>Event-driven lifecycle
+            <ol>
+              <li>Install event</li>
+              <li>Activate event</li>
+            </ol>
+          </li>
+          <li>No persistent DOM access</li>
+        </ul>
+        <pre><code class="language-javascript">chrome.runtime.onInstalled.addListener(() => {
+  console.log('Installed');
+});</code></pre>
+        <table>
+          <thead>
+            <tr><th colspan="2">Lifecycle</th></tr>
+            <tr><th>Phase</th><th>Behavior</th></tr>
+          </thead>
+          <tbody>
+            <tr><td rowspan="2">Active</td><td>Handles events</td></tr>
+            <tr><td>Terminates after 30s idle</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="toolbar">
+        <button data-testid="copy-turn-action-button">Copy</button>
+        <button data-testid="regenerate-button">Regenerate</button>
+        <button data-testid="thumbs-up-button">Thumbs up</button>
       </div>
     </article>
   </main>

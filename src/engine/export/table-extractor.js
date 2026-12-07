@@ -17,6 +17,8 @@
  *   - Deduplicates case-insensitively with suffix " 2", " 3", etc.
  */
 
+import { buildTableMatrix } from './table-matrix.js';
+
 /**
  * Strips forbidden characters and normalizes candidate sheet names for Excel.
  * @param {string} raw
@@ -100,34 +102,12 @@ export function toTables(data) {
         nearestHeading = block.text.trim();
       } else if (block.type === 'table') {
         tableCount++;
-        const headers = Array.isArray(block.headers) ? [...block.headers] : [];
-        const rawRows = Array.isArray(block.rows) ? block.rows : [];
-
-        // Determine column count
-        const colCount = Math.max(
-          headers.length,
-          ...rawRows.map(r => (Array.isArray(r) ? r.length : 0)),
-          1
-        );
-
-        // Normalize headers
-        const normHeaders = [];
-        for (let c = 0; c < colCount; c++) {
-          normHeaders.push(headers[c] !== undefined && headers[c] !== null ? String(headers[c]).trim() : `Column ${c + 1}`);
-        }
-
-        // Normalize rows (pad jagged rows to match colCount)
-        const normRows = rawRows.map(r => {
-          const cells = [];
-          for (let c = 0; c < colCount; c++) {
-            const val = Array.isArray(r) ? r[c] : '';
-            cells.push(val !== undefined && val !== null ? val : '');
-          }
-          return cells;
-        });
+        const matrix = buildTableMatrix(block);
+        const normHeaders = matrix.headers.length > 0 ? matrix.headers : ['Column 1'];
+        const normRows = matrix.rows;
 
         // Resolve sheet name
-        const rawName = block.caption || nearestHeading || `Table ${tableCount}`;
+        const rawName = block.caption || matrix.caption || nearestHeading || `Table ${tableCount}`;
         const sanitized = sanitizeSheetName(rawName, tableCount);
         const sheetName = deduplicateSheetName(sanitized, usedNamesLower);
 
@@ -136,7 +116,7 @@ export function toTables(data) {
           headers: normHeaders,
           rows: normRows,
           sourceMessageIndex: msgIdx,
-          caption: block.caption || null
+          caption: block.caption || matrix.caption || null
         });
       }
     });

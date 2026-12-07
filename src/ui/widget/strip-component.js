@@ -633,7 +633,9 @@ export class StripComponent {
 
     const isChatGPT = data.provider === 'ChatGPT';
     const isClaude = data.provider === 'Claude';
+    const isGemini = data.provider === 'Gemini';
     this.root.classList.toggle('strip-claude', isClaude);
+    this.root.classList.toggle('strip-gemini', isGemini);
 
     // -------------------------------------------------------------------------
     // 1. Render Top Row: Session and Weekly limit bars (Claude & Gemini)
@@ -792,10 +794,6 @@ export class StripComponent {
           setText(this.ctxMsgs, `~${data.msgsLeft} msgs left`);
           show(this.ctxMsgs, true);
         }
-      } else if (data.provider === 'Gemini') {
-        const note = data.rightNote ? ` (${data.rightNote})` : '';
-        setText(this.ctxMsgs, `N/A msgs left${note}`);
-        show(this.ctxMsgs, true);
       } else if (data.rightNote) {
         setText(this.ctxMsgs, data.rightNote);
         show(this.ctxMsgs, true);

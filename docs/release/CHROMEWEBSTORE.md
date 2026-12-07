@@ -47,6 +47,9 @@ Every declared permission serves a single necessary purpose.
 ### `unlimitedStorage`
 - **Justification:** Lets the Capsules and Skills the user saves grow past the 10 MB `chrome.storage.local` quota (a Capsule can be up to 100,000 characters). Data stays on the device; the permission shows no install warning.
 
+### `scripting`
+- **Justification:** Injects the extension's content script (`content/content-script.js`) and page-world observer (`content/network-interceptor.js` on ChatGPT or `content/claude-limit-watcher.js` on Claude) into an already-open supported tab when the side panel opens and connects to it (for example, tabs that were open before the extension was installed or updated). Only runs on the declared host-permission sites (`chatgpt.com`, `chat.openai.com`, `claude.ai`, `gemini.google.com`).
+
 ### Host Permission: `https://chatgpt.com/*` and `https://chat.openai.com/*`
 - **Justification:** Runs the content script on ChatGPT to read the open conversation, detect the model and plan, and draw the context meter. It reads the conversation through ChatGPT's own same-origin endpoints (`/api/auth/session`, `/backend-api/conversation/{id}`, `/backend-api/memories`). Those are the same requests the page itself makes, sent only to ChatGPT.
 

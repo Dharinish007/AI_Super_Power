@@ -40,9 +40,9 @@ import { runSelectorHealthTests } from './unit/selector-health.test.js';
 import { runHandoffSuggestionTests } from './unit/handoff-suggestion.test.js';
 import { runExportParserTests } from './unit/export-parser.test.js';
 import { runMarkdownExporterTests } from './unit/markdown-exporter.test.js';
-import { runPrintHtmlExporterTests } from './unit/print-html-exporter.test.js';
 import { runTableExtractorTests } from './unit/table-extractor.test.js';
 import { runExcelWriterTests } from './unit/excel-writer.test.js';
+import { runDocxPdfExporterTests } from './unit/docx-pdf-exporter.test.js';
 import { runExportDialogTests } from './unit/export-dialog.test.js';
 import { runNavRailTests } from './unit/nav-rail.test.js';
 import { runSidepanelUiTests } from './unit/sidepanel-ui.test.js';
@@ -85,9 +85,9 @@ const SUITES = [
   runHandoffSuggestionTests, // Smart handoff suggestion at 80% usage
   runExportParserTests, // Chat Export types & message parsers (P1)
   runMarkdownExporterTests, // Chat Export toMarkdown exporter (P2)
-  runPrintHtmlExporterTests, // Chat Export toPrintHtml exporter (P4)
   runTableExtractorTests, // Chat Export toTables extractor (P5)
   runExcelWriterTests, // Chat Export toExcel OpenXML writer (P5)
+  runDocxPdfExporterTests, // Chat Export toDocx & toPdf renderers (Stage 4)
   runExportDialogTests, // Chat Export UI Dialog & Drawer wiring (P3)
   runContextMonitorModelTests, // Context Monitor pure view-model
   runNavRailTests, // Claude Message Navigation Rail

@@ -27,6 +27,7 @@ AI Context Monitor is a browser extension that shows how much of the AI model's 
 - `chrome.storage.local`: Memories (fact, category, topic key, project, tags, site name, dates) and the review inbox of learned facts (at most 50). You can edit or delete each one in Brain → Memory.
 - `chrome.storage.local`: Skills (instructions you write, plus three starter Skills you can edit or delete).
 - A Capsules, Skills or Memories file, only when you click Export: it is downloaded to your device by your browser and goes nowhere else. Import reads a file you pick.
+- **Conversation chat exports (Markdown, Word `.docx`, PDF, Excel `.xlsx`):** generated locally in your browser and saved directly to your device only when you export a chat. Exported files are sent nowhere, and memory-tool / tool-call content is excluded.
 - `chrome.storage.local`: at most one pending hand-off (Capsule prompt plus the conversation you chose to hand off), removed when used, dismissed, or after a day.
 
 - `chrome.storage.local`: for the sidebar badges, the usage percentage of up to 200 recent chats per site, keyed by the site's own chat ID (no titles or text).

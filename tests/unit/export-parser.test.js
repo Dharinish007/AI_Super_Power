@@ -4,7 +4,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import {
   createParagraphBlock,
   createHeadingBlock,
@@ -21,6 +21,8 @@ import {
 } from '../../src/engine/export/types.js';
 import { DOMBlockParser } from '../../src/providers/claude/dom-block-parser.js';
 import { ClaudeMessageParser, parseMarkdownBlocks } from '../../src/providers/claude/claude-message-parser.js';
+import { ProviderCoordinator } from '../../src/providers/common/provider-coordinator.js';
+import { toMarkdown } from '../../src/engine/export/markdown-exporter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -277,5 +279,296 @@ export async function runExportParserTests() {
     assert('parseFromDom extracts user and assistant turns', domExport.messages.length === 2 && domExport.messages[0].role === 'user' && domExport.messages[1].role === 'assistant');
   }
 
+  // =========================================================================
+  // 5. Lightweight HTML-to-DOM helper for Golden Fixture Tests
+  // =========================================================================
+  function parseHtmlToMockDoc(html) {
+    const VOID_TAGS = new Set(['meta', 'br', 'hr', 'img', 'input', 'link']);
+    function createNode(tag, attrs = {}, text = null) {
+      const node = {
+        tagName: tag ? tag.toUpperCase() : '#TEXT',
+        _text: text,
+        children: [],
+        childNodes: [],
+        attributes: { ...attrs },
+        parentElement: null,
+        get className() { return this.attributes.class || ''; },
+        set className(v) { this.attributes.class = String(v || ''); },
+        get rowSpan() { return parseInt(this.attributes.rowspan || '1', 10) || 1; },
+        get colSpan() { return parseInt(this.attributes.colspan || '1', 10) || 1; },
+        classList: {
+          contains(c) { return (node.attributes.class || '').split(/\s+/).includes(c); }
+        },
+        getAttribute(k) {
+          return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+        },
+        hasAttribute(k) {
+          return Object.prototype.hasOwnProperty.call(this.attributes, k);
+        },
+        get textContent() {
+          if (this._text !== null && this.childNodes.length === 0) return this._text;
+          return this.childNodes.map(c => (c.tagName === '#TEXT' ? (c._text || '') : c.textContent)).join('');
+        },
+        set textContent(v) {
+          this._text = String(v ?? '');
+          this.children = [];
+          this.childNodes = [];
+        },
+        appendChild(child) {
+          child.parentElement = this;
+          this.childNodes.push(child);
+          if (child.tagName !== '#TEXT') this.children.push(child);
+          return child;
+        },
+        remove() {
+          if (!this.parentElement) return;
+          this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+          this.parentElement.childNodes = this.parentElement.childNodes.filter(c => c !== this);
+          this.parentElement = null;
+        },
+        cloneNode(deep = true) {
+          const cloned = createNode(tag, this.attributes, this._text);
+          if (deep) {
+            for (const c of this.childNodes) {
+              cloned.appendChild(c.cloneNode(true));
+            }
+          }
+          return cloned;
+        },
+        matches(selGroup) {
+          if (!this.tagName || this.tagName === '#TEXT') return false;
+          return selGroup.split(',').some(sel => matchSingle(this, sel.trim()));
+        },
+        closest(selGroup) {
+          let cur = this;
+          while (cur) {
+            if (cur.matches && cur.matches(selGroup)) return cur;
+            cur = cur.parentElement;
+          }
+          return null;
+        },
+        querySelector(selGroup) {
+          return this.querySelectorAll(selGroup)[0] || null;
+        },
+        querySelectorAll(selGroup) {
+          const results = [];
+          const walk = (n) => {
+            for (const c of n.children || []) {
+              if (c.matches(selGroup)) results.push(c);
+              walk(c);
+            }
+          };
+          walk(this);
+          return results;
+        }
+      };
+      return node;
+    }
+
+    function matchSingle(el, sel) {
+      if (!sel) return false;
+      // Handle descendant combinator (e.g. "sup a[href]")
+      const parts = sel.split(/\s+/).filter(Boolean);
+      if (parts.length > 1) {
+        const last = parts[parts.length - 1];
+        if (!matchSimple(el, last)) return false;
+        let cur = el.parentElement;
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchSimple(cur, parts[i])) {
+            cur = cur.parentElement;
+          }
+          if (!cur) return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      }
+      return matchSimple(el, parts[0]);
+    }
+
+    function matchSimple(el, sel) {
+      let s = sel.replace(/^:scope\s*>\s*/, '');
+      const tagMatch = s.match(/^[a-zA-Z0-9_-]+/);
+      if (tagMatch) {
+        if (el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
+        s = s.slice(tagMatch[0].length);
+      }
+      const classMatches = [...s.matchAll(/\.([a-zA-Z0-9_-]+)/g)];
+      for (const cm of classMatches) {
+        if (!el.classList.contains(cm[1])) return false;
+      }
+      const attrMatches = [...s.matchAll(/\[([^\]=*^$]+)(?:([*^$]?=)["']?([^"'\]]*)["']?)?\]/g)];
+      for (const am of attrMatches) {
+        const [, attr, op, val] = am;
+        const actual = el.getAttribute(attr);
+        if (!op) {
+          if (actual === null) return false;
+        } else if (op === '=') {
+          if (actual !== val) return false;
+        } else if (op === '*=') {
+          if (!actual || !actual.toLowerCase().includes(val.toLowerCase())) return false;
+        } else if (op === '^=') {
+          if (!actual || !actual.startsWith(val)) return false;
+        }
+      }
+      return true;
+    }
+
+    const root = createNode('document');
+    const stack = [root];
+    const tokenRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9_-]+)\s*>|<([a-zA-Z0-9_-]+)([^>]*)>|([^<]+)/g;
+    let match;
+    while ((match = tokenRe.exec(html)) !== null) {
+      if (match[1]) {
+        const closeTag = match[1].toUpperCase();
+        for (let i = stack.length - 1; i > 0; i--) {
+          if (stack[i].tagName === closeTag) {
+            stack.length = i;
+            break;
+          }
+        }
+      } else if (match[2]) {
+        const tag = match[2].toLowerCase();
+        const attrStr = match[3] || '';
+        const selfClose = attrStr.trim().endsWith('/') || VOID_TAGS.has(tag);
+        const attrs = {};
+        const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>/]+)))?/g;
+        let am;
+        while ((am = attrRe.exec(attrStr)) !== null) {
+          if (am[1] === '/') continue;
+          attrs[am[1].toLowerCase()] = am[2] ?? am[3] ?? am[4] ?? '';
+        }
+        const el = createNode(tag, attrs);
+        stack[stack.length - 1].appendChild(el);
+        if (!selfClose) stack.push(el);
+      } else if (match[4]) {
+        stack[stack.length - 1].appendChild(createNode(null, {}, match[4]));
+      }
+    }
+    root.title = root.querySelector('title')?.textContent?.trim() || '';
+    return root;
+  }
+
+  // =========================================================================
+  // 6. Golden Fixture Tests: ChatGPT & Gemini Structured Export
+  // =========================================================================
+  {
+    const chatgptHtml = fs.readFileSync(path.resolve(__dirname, '../fixtures/chatgpt.html'), 'utf8');
+    const chatgptDoc = parseHtmlToMockDoc(chatgptHtml);
+    const chatgptExport = DOMBlockParser.parseConversationDom(chatgptDoc, {
+      provider: 'ChatGPT',
+      model: 'gpt-4o',
+      title: chatgptDoc.title
+    });
+
+    assert('ChatGPT golden fixture extracts 2 turns', chatgptExport.messages.length === 2);
+    const asstBlocks = chatgptExport.messages[1].blocks;
+    assert('ChatGPT assistant preserves heading block', asstBlocks.some(b => b.type === 'heading' && b.level === 2 && b.text === 'Manifest V3 Architecture'));
+    assert('ChatGPT assistant preserves inline citation [^1] and KaTeX $O(n)$', asstBlocks.some(b => b.type === 'paragraph' && b.text.includes('[^1]')) && asstBlocks.some(b => b.type === 'paragraph' && b.text.includes('$O(n)$')));
+    assert('ChatGPT assistant extracts KaTeX display math block', asstBlocks.some(b => b.type === 'math' && b.display === true && b.tex === 'T = t_0 + k n'));
+    assert('ChatGPT assistant preserves nested list items', asstBlocks.some(b => b.type === 'list' && b.items.some(it => typeof it === 'object' && it.text === 'Event-driven lifecycle' && it.ordered === true && it.items.length === 2)));
+    assert('ChatGPT assistant preserves code block with language', asstBlocks.some(b => b.type === 'code' && b.language === 'javascript' && b.code.includes('onInstalled')));
+    const cgTable = asstBlocks.find(b => b.type === 'table');
+    assert('ChatGPT assistant preserves table rowSpan/colSpan and multi-row headers', Boolean(cgTable && cgTable.headerRows?.length === 2 && cgTable.headerRows[0][0].colSpan === 2 && cgTable.rawRows?.[0]?.[0]?.rowSpan === 2));
+    assert('ChatGPT assistant emits footnote block with title and url', asstBlocks.some(b => b.type === 'footnote' && b.number === 1 && b.title === 'Chrome MV3 Service Workers' && b.url.includes('developer.chrome.com')));
+    const cgMd = toMarkdown(chatgptExport);
+    assert('ChatGPT exported Markdown strips UI chrome (Copy/Regenerate/Thumbs up)', !cgMd.includes('Regenerate') && !cgMd.includes('Thumbs up'));
+
+    const geminiHtml = fs.readFileSync(path.resolve(__dirname, '../fixtures/gemini.html'), 'utf8');
+    const geminiDoc = parseHtmlToMockDoc(geminiHtml);
+    const geminiExport = DOMBlockParser.parseConversationDom(geminiDoc, {
+      provider: 'Gemini',
+      model: 'gemini-3.5-flash',
+      title: geminiDoc.title
+    });
+
+    assert('Gemini golden fixture extracts 2 turns', geminiExport.messages.length === 2);
+    const gemBlocks = geminiExport.messages[1].blocks;
+    assert('Gemini assistant preserves heading block', gemBlocks.some(b => b.type === 'heading' && b.level === 3 && b.text === 'Transport Comparison'));
+    assert('Gemini assistant preserves MathJax data-tex inline math', gemBlocks.some(b => b.type === 'paragraph' && b.text.includes('$\\frac{B}{L}$')));
+    assert('Gemini assistant preserves nested list', gemBlocks.some(b => b.type === 'list' && b.items.some(it => typeof it === 'object' && it.text === 'WebSockets' && it.items.length === 2)));
+    assert('Gemini assistant preserves python code block', gemBlocks.some(b => b.type === 'code' && b.language === 'python' && b.code.includes('stream_events')));
+    assert('Gemini assistant preserves table and footnote', gemBlocks.some(b => b.type === 'table') && gemBlocks.some(b => b.type === 'footnote' && b.number === 1 && b.title === 'WHATWG WebSockets Spec'));
+    const gemMd = toMarkdown(geminiExport);
+    assert('Gemini exported Markdown strips model-thoughts and footer chrome', !gemMd.includes('Internal chain of thought') && !gemMd.includes('Good response'));
+
+    // Route test: ProviderCoordinator.buildExportData() uses DOMBlockParser for Gemini
+    const origDoc = globalThis.document;
+    try {
+      globalThis.document = geminiDoc;
+      const coordExport = ProviderCoordinator.prototype.buildExportData.call({
+        provider: { name: 'Gemini' },
+        _api: null,
+        _lastViewState: { model: '3.5 Flash', usageEvidenceType: 'OBSERVED' },
+        latestState: {}
+      });
+      assert('ProviderCoordinator.buildExportData routes Gemini through DOMBlockParser (not flat paragraph)', coordExport.messages[1].blocks.some(b => b.type === 'heading') && coordExport.messages[1].blocks.some(b => b.type === 'table'));
+    } finally {
+      globalThis.document = origDoc;
+    }
+  }
+
+  // =========================================================================
+  // 7. Unit Tests: MathJax data-latex, Claude Tool Filtering, Artifact Placeholder
+  // =========================================================================
+  {
+    const mathContainer = parseHtmlToMockDoc(
+      '<div><p>Inline <span data-latex="a^2 + b^2 = c^2">a^2+b^2=c^2</span></p><div class="math-block" data-latex="\\sum_{i=1}^n i">sum</div></div>'
+    ).children[0];
+    const mathBlocks = DOMBlockParser.parseElement(mathContainer);
+    assert('MathJax data-latex extracts inline $...$ and display math block',
+      mathBlocks.some(b => b.type === 'paragraph' && b.text.includes('$a^2 + b^2 = c^2$')) &&
+      mathBlocks.some(b => b.type === 'math' && b.display === true && b.tex === '\\sum_{i=1}^n i'));
+
+    const artifactContainer = parseHtmlToMockDoc(
+      '<div><div data-testid="artifact-card" data-artifact-title="Sales Dashboard"><a href="https://claude.ai/artifacts/abc123">Open</a></div><div class="artifact-embed"></div></div>'
+    ).children[0];
+    const artifactBlocks = DOMBlockParser.parseElement(artifactContainer);
+    assert('Claude artifact with title and link emits artifact block',
+      artifactBlocks.some(b => b.type === 'artifact' && b.title === 'Sales Dashboard' && b.url === 'https://claude.ai/artifacts/abc123'));
+    assert('Claude artifact without details renders "Artifact (details unavailable)"',
+      toMarkdown({ title: 'T', provider: 'Claude', source: 'dom', exportedAt: 1, messages: [{ id: '1', role: 'assistant', blocks: [artifactBlocks[1]] }] })
+        .includes('Artifact (details unavailable)'));
+
+    const toolConv = {
+      uuid: 'conv-tools',
+      name: 'Tool Filter Test',
+      current_leaf_message_uuid: 'm2',
+      chat_messages: [
+        { uuid: 'm1', sender: 'human', text: 'Check my memory', parent_message_uuid: null },
+        {
+          uuid: 'm2',
+          sender: 'assistant',
+          parent_message_uuid: 'm1',
+          content: [
+            { type: 'tool_use', name: 'memory_user_edits', input: { action: 'view' } },
+            { type: 'tool_result', content: [{ type: 'text', text: 'SECRET_MEMORY_FILE_CONTENTS' }] },
+            { type: 'memory', text: 'Private memory note' },
+            { type: 'text', text: 'Here is your answer.' }
+          ],
+          attachments: [
+            { file_name: 'memory.txt', file_type: 'memory', extracted_content: 'SHOULD_NOT_EXPORT' },
+            { file_name: 'notes.md', file_type: 'text/markdown', extracted_content: 'Public note' }
+          ]
+        }
+      ]
+    };
+    const filteredExport = ClaudeMessageParser.parseFromApi(toolConv);
+    const serialized = JSON.stringify(filteredExport);
+    assert('ClaudeMessageParser.parseFromApi drops tool_use, tool_result, and memory content',
+      !serialized.includes('tool_use') &&
+      !serialized.includes('SECRET_MEMORY_FILE_CONTENTS') &&
+      !serialized.includes('Private memory note') &&
+      !serialized.includes('SHOULD_NOT_EXPORT') &&
+      serialized.includes('Here is your answer.') &&
+      serialized.includes('notes.md'));
+  }
+
   return { passed, failed };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runExportParserTests().then(({ passed, failed }) => {
+    console.log(`\nExport Parser Tests: ${passed} passed, ${failed} failed`);
+    if (failed > 0) process.exit(1);
+  });
 }
