@@ -20,10 +20,13 @@
 
 export const CAPSULE_START = '=== CAPSULE START ===';
 export const CAPSULE_END = '=== CAPSULE END ===';
+export const CAPSULE_MARKERS = Object.freeze({ start: CAPSULE_START, end: CAPSULE_END });
 export const CAPSULE_MAX_SELECTION = 4000;
 export const CAPSULES_KEY = 'capsules';
 export const SKILLS_KEY = 'skills';
 export const CAPSULE_HANDOFF_KEY = 'capsuleHandoff';
+/** Memory categories (src/core/memory.js); the shared store keeps `category` / `key` only when valid. */
+export const MEMORY_CATEGORIES = ['profile', 'preference', 'project', 'instruction', 'skill', 'decision', 'other'];
 // Hand-off conversation size: ~15K tokens, fits even Gemini's free 32K window with room for the reply
 export const CAPSULE_MAX_TRANSCRIPT = 60000;
 const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
@@ -184,8 +187,9 @@ export function buildQuickCapsule(messages) {
  * @returns {Promise<{ title: string, body: string }|null>}
  */
 export async function quickCapsule(selection, getTranscript) {
-  return selection
-    ? { title: selection.split('\n').find(l => l.trim()).trim().slice(0, 60), body: selection }
+  const firstLine = typeof selection === 'string' ? selection.split('\n').find(l => l.trim()) : null;
+  return firstLine
+    ? { title: firstLine.trim().slice(0, 60), body: selection }
     : buildQuickCapsule(await getTranscript());
 }
 
@@ -209,15 +213,16 @@ export async function clearHandoff(area) {
 
 /**
  * @param {string} text Reply text
- * @param {{ loose?: boolean }} [opts] loose: no markers needed (the whole reply is the Capsule)
+ * @param {{ loose?: boolean, markers?: { start: string, end: string } }} [opts] loose: no markers needed
+ *   (the whole reply is the Capsule); markers: other START / END lines (Memory's Learn reply)
  * @returns {{ title: string, body: string }|null} null when there is no complete Capsule
  */
-export function parseCapsule(text, { loose = false } = {}) {
+export function parseCapsule(text, { loose = false, markers = CAPSULE_MARKERS } = {}) {
   const src = String(text || '').replace(/\r\n?/g, '\n');
-  const start = src.indexOf(CAPSULE_START);
-  const end = start < 0 ? -1 : src.indexOf(CAPSULE_END, start + CAPSULE_START.length);
+  const start = src.indexOf(markers.start);
+  const end = start < 0 ? -1 : src.indexOf(markers.end, start + markers.start.length);
   if (!loose && end < 0) return null; // No START, or the reply is still streaming
-  let body = src.slice(start < 0 ? 0 : start + CAPSULE_START.length, end < 0 ? undefined : end).trim();
+  let body = src.slice(start < 0 ? 0 : start + markers.start.length, end < 0 ? undefined : end).trim();
   // A fence the AI put inside the markers (opening and closing pair); fences in Key snippets stay
   const fence = body.match(/^(`{3,})[\w-]*\n/);
   if (fence && body.endsWith(`\n${fence[1]}`)) body = body.slice(fence[0].length, -fence[1].length - 1).trim();
@@ -249,12 +254,13 @@ export function latestReplyText(doc, replySelector) {
  * @param {Document} doc
  * @param {string} replySelector Matches assistant replies (never the user's prompt, which holds the markers too)
  * @param {string|null} [ignoreBody] Body of a Capsule already on the page before this one was asked for
+ * @param {{ start: string, end: string }} [markers] START / END lines to look for (default: Capsule's)
  */
-export function readLatestCapsule(doc, replySelector, ignoreBody = null) {
+export function readLatestCapsule(doc, replySelector, ignoreBody = null, markers = CAPSULE_MARKERS) {
   if (!doc || !replySelector) return null;
   const replies = doc.querySelectorAll(replySelector);
   for (let i = replies.length - 1; i >= Math.max(0, replies.length - CAPSULE_REPLIES_SCANNED); i--) {
-    const capsule = parseCapsule(replies[i].innerText || replies[i].textContent);
+    const capsule = parseCapsule(replies[i].innerText || replies[i].textContent, { markers });
     if (capsule) return capsule.body === ignoreBody ? null : capsule;
   }
   return null;
@@ -315,9 +321,24 @@ export const STARTER_SKILLS = [
 
 const newCapsuleId = () => (globalThis.crypto?.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
 
+/** Memory key "category.topic-with-dashes" (topic <= 40 characters), or null. */
+export function normalizeMemoryKey(input) {
+  if (typeof input !== 'string') return null;
+  const [cat, ...rest] = input.trim().toLowerCase().split('.');
+  const topic = rest.join('-').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  return MEMORY_CATEGORIES.includes(cat) && topic ? `${cat}.${topic}` : null;
+}
+
+/** Memory-only fields: given ones replace, missing ones are kept; absent when never set (Capsules, Skills). */
+function memoryFields(c, old = null) {
+  const category = MEMORY_CATEGORIES.includes(c?.category) ? c.category : old?.category;
+  const key = c?.key !== undefined ? normalizeMemoryKey(c.key) : old?.key;
+  return { ...(category ? { category } : {}), ...(key ? { key } : {}) };
+}
+
 const STORE_WRITE_QUEUES = new WeakMap();
 
-function enqueueStoreWrite(area, key, fn) {
+export function enqueueStoreWrite(area, key, fn) {
   if (!area || typeof area !== 'object') return Promise.resolve().then(fn);
   let queues = STORE_WRITE_QUEUES.get(area);
   if (!queues) {
@@ -337,13 +358,16 @@ function enqueueStoreWrite(area, key, fn) {
 export class CapsuleStore {
   /**
    * @param {{ get: Function, set: Function }} area chrome.storage.local (or a fake with the same API)
-   * @param {{ key?: string, noun?: string }} [opts] Storage key and item name ('Capsule' / 'Skill') for
-   *   defaults, errors and the export file
+   * @param {{ key?: string, noun?: string, plural?: string, reject?: ((item: Object) => string|null)|null }} [opts]
+   *   Storage key, item name ('Capsule' / 'Skill' / 'Memory') and its plural for defaults, errors and the
+   *   export file; `reject` refuses an item (save throws its message, import skips it)
    */
-  constructor(area, { key = CAPSULES_KEY, noun = 'Capsule' } = {}) {
+  constructor(area, { key = CAPSULES_KEY, noun = 'Capsule', plural = `${noun}s`, reject = null } = {}) {
     this.area = area;
     this.key = key;
     this.noun = noun;
+    this.plural = plural;
+    this.reject = reject;
   }
 
   _enqueue(fn) {
@@ -373,7 +397,8 @@ export class CapsuleStore {
     return this._enqueue(async () => {
       const list = await this.list();
       const now = Date.now();
-      const i = capsule.id ? list.findIndex(c => c.id === capsule.id) : -1;
+      let i = capsule.id ? list.findIndex(c => c.id === capsule.id) : -1;
+      if (i < 0 && typeof capsule.match === 'function') i = list.findIndex(capsule.match);
       const old = i >= 0 ? list[i] : null;
       const item = {
         id: old ? old.id : newCapsuleId(),
@@ -384,9 +409,12 @@ export class CapsuleStore {
         tags: normalizeTags(capsule.tags ?? old?.tags),
         project: normalizeProject(capsule.project !== undefined ? capsule.project : old?.project),
         pinned: Boolean(capsule.pinned ?? old?.pinned),
+        ...memoryFields(capsule, old),
         createdAt: old ? old.createdAt : now,
         updatedAt: now
       };
+      const why = this.reject?.(item);
+      if (why) throw new Error(why);
       if (i >= 0) list[i] = item; else list.unshift(item);
       await this.area.set({ [this.key]: list });
       return item;
@@ -421,7 +449,7 @@ export class CapsuleStore {
   async importMany(json, now = Date.now()) {
     return this._enqueue(async () => {
       let data;
-      const wrong = `Not a ${this.noun}s file`;
+      const wrong = `Not a ${this.plural} file`;
       try { data = JSON.parse(json); } catch (e) { throw new Error(wrong, { cause: e }); }
       const items = Array.isArray(data) ? data : data?.[this.key];
       if (!Array.isArray(items)) throw new Error(wrong);
@@ -431,7 +459,7 @@ export class CapsuleStore {
       for (const raw of items) {
         const c = normalizeCapsule(raw, now, this.noun);
         const i = c ? byId.get(c.id) : undefined;
-        if (!c || (i !== undefined && !(c.updatedAt > list[i].updatedAt))) { counts.skipped++; continue; }
+        if (!c || this.reject?.(c) || (i !== undefined && !(c.updatedAt > list[i].updatedAt))) { counts.skipped++; continue; }
         if (i !== undefined) { list[i] = c; counts.updated++; } else { byId.set(c.id, list.length); list.push(c); counts.added++; }
       }
       list.sort((a, b) => b.createdAt - a.createdAt);
@@ -443,7 +471,7 @@ export class CapsuleStore {
 
 /** Export file text: every Capsule (or Skill: key 'skills'), newest first. */
 export function exportCapsules(list, key = CAPSULES_KEY) {
-  return JSON.stringify({ app: 'ai-context-monitor', version: 1, exportedAt: Date.now(), [key]: list }, null, 2);
+  return JSON.stringify({ app: 'ai-super-powers', version: 1, exportedAt: Date.now(), [key]: list }, null, 2);
 }
 
 /**
@@ -463,6 +491,7 @@ export function normalizeCapsule(raw, now = Date.now(), noun = 'Capsule') {
     tags: normalizeTags(raw.tags),
     project: normalizeProject(raw.project),
     pinned: raw.pinned === true,
+    ...memoryFields(raw),
     createdAt,
     updatedAt: Math.max(createdAt, time(raw.updatedAt))
   };

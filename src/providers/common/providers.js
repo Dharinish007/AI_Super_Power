@@ -435,10 +435,10 @@ export const ClaudeProvider = {
       return Number.isFinite(t) ? t : null;
     };
     const out = [];
-    const add = (key, label, val, resetsAt) => {
+    const add = (key, label, val, resetsAt, isPercent = false) => {
       const num = Number(val);
       if (!Number.isFinite(num) || num < 0) return;
-      const pct = num <= 1 && num > 0 ? Math.round(num * 100) : Math.min(100, Math.round(num));
+      const pct = !isPercent && num <= 1 && num > 0 ? Math.round(num * 100) : Math.min(100, Math.round(num));
       out.push({ id: key, key, label, used: pct, total: 100, percent: pct, resetsAt: at(resetsAt), source: 'api' });
     };
 
@@ -446,10 +446,11 @@ export const ClaudeProvider = {
       for (const l of usage.limits) {
         if (!l || typeof l !== 'object') continue;
         const model = l.scope?.model?.display_name;
-        const val = l.percent ?? l.utilization;
-        if (l.kind === 'session' || l.kind === '5h' || l.kind === 'five_hour') add('5h', '5h', val, l.resets_at);
-        else if (l.kind === 'weekly_all' || l.kind === '7d' || l.kind === 'seven_day') add('weekly', 'Weekly', val, l.resets_at);
-        else if (l.kind === 'weekly_scoped' && model) add(`weekly:${model}`, `Weekly · ${model}`, val, l.resets_at);
+        const hasPercent = l.percent !== undefined && l.percent !== null;
+        const val = hasPercent ? l.percent : l.utilization;
+        if (l.kind === 'session' || l.kind === '5h' || l.kind === 'five_hour') add('5h', '5h', val, l.resets_at, hasPercent);
+        else if (l.kind === 'weekly_all' || l.kind === '7d' || l.kind === 'seven_day') add('weekly', 'Weekly', val, l.resets_at, hasPercent);
+        else if (l.kind === 'weekly_scoped' && model) add(`weekly:${model}`, `Weekly · ${model}`, val, l.resets_at, hasPercent);
       }
     }
 
@@ -464,8 +465,9 @@ export const ClaudeProvider = {
     for (const [field, key, label] of top) {
       if (usage[field] && !out.some(o => o.id === key || o.key === key)) {
         const bucket = usage[field];
-        const val = bucket.utilization ?? bucket.percent;
-        add(key, label, val, bucket.resets_at);
+        const hasUtil = bucket.utilization !== undefined && bucket.utilization !== null;
+        const val = hasUtil ? bucket.utilization : bucket.percent;
+        add(key, label, val, bucket.resets_at, !hasUtil);
       }
     }
     return out;

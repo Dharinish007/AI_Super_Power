@@ -56,5 +56,16 @@ export function runHistoryTests() {
   const after2 = addSample(after1, 40, now + 5 * 60000);
   assert('addSample appends second point', after2.length === 2 && after2[1].pct === 40);
 
+  // Regression: downsampled older bucket near 24h boundary stays monotonic and does not mutate input
+  const hourBase = Math.floor((now - D) / H) * H;
+  const nearCutoffNow = hourBase + D + 10 * 60000;
+  const boundaryPts = [
+    { t: hourBase + 5 * 60000, pct: 20 },  // older than 24h -> bucket t = hourBase + 30m
+    { t: hourBase + 15 * 60000, pct: 60 }  // within 24h -> t = hourBase + 15m
+  ];
+  const sortedOut = downsampleHistory(boundaryPts, nearCutoffNow);
+  assert('downsampleHistory keeps timestamps monotonic across 24h boundary and avoids input mutation',
+    sortedOut.length === 2 && sortedOut[0].t <= sortedOut[1].t && boundaryPts[1].gap === undefined);
+
   return { passed, failed };
 }

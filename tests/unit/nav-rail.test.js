@@ -260,6 +260,26 @@ export async function runNavRailTests() {
   );
   newRail.destroy();
 
+  // Regression: destroy() removes matchMedia listener
+  {
+    let mqlRemoved = false;
+    const mql = {
+      matches: false,
+      addEventListener() {},
+      removeEventListener() { mqlRemoved = true; }
+    };
+    const mqlWin = {
+      innerWidth: 1280, innerHeight: 800,
+      location: { pathname: '/chat/1' },
+      addEventListener() {}, removeEventListener() {},
+      matchMedia: () => mql
+    };
+    const mqlRail = new ClaudeNavRail({ document: createMockDocument(), window: mqlWin });
+    mqlRail.mount();
+    mqlRail.destroy();
+    assert('destroy() removes matchMedia change listener', mqlRemoved === true);
+  }
+
   rail.destroy();
   console.log(`  Message Navigation Rail Results: ${passed} passed, ${failed} failed`);
   return { passed, failed };

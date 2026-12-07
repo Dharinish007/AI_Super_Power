@@ -36,12 +36,14 @@ export function servePanel({ runtime, page, getState, actions }) {
   let pending = null;
   let timer = null;
   const watchers = new Map(); // call id -> stop (the current port's only)
+  const stoppedEarly = new Set();
   // Everything below talks to one port at a time: the newest. Replies for an older port are dropped.
   const drop = (p) => {
     if (port !== p) return;
     port = null; pending = null; clearTimeout(timer); timer = null;
     for (const stop of watchers.values()) stop();
     watchers.clear();
+    stoppedEarly.clear();
   };
   const send = (p, m) => { if (port !== p) return; try { p.postMessage(m); } catch (_) { drop(p); } };
   const flush = () => {
@@ -57,13 +59,19 @@ export function servePanel({ runtime, page, getState, actions }) {
     port = p;
     p.onDisconnect.addListener(() => drop(p));
     p.onMessage.addListener(async (m) => {
-      if (m?.type === 'STOP_WATCH') { watchers.get(m.id)?.(); watchers.delete(m.id); return; }
+      if (m?.type === 'STOP_WATCH') {
+        const stop = watchers.get(m.id);
+        if (stop) { stop(); watchers.delete(m.id); }
+        else stoppedEarly.add(m.id);
+        return;
+      }
       if (m?.type !== 'CALL') return;
       try {
         let value;
         if (m.name === 'watchCapsule') {
-          const stop = await page.watchCapsule((capsule) => send(p, { type: 'CAPSULE', id: m.id, capsule }));
-          if (port === p) watchers.set(m.id, stop); else stop(); // the panel left while it started
+          const stop = await page.watchCapsule((capsule) => send(p, { type: 'CAPSULE', id: m.id, capsule }), ...(m.args || []));
+          if (port === p && !stoppedEarly.delete(m.id)) watchers.set(m.id, stop);
+          else stop(); // the panel left or stopped the watch while it started
         } else if (PAGE_CALLS.includes(m.name)) value = await page[m.name](...(m.args || []));
         else if (ACTION_CALLS.includes(m.name)) value = await actions[m.name](...(m.args || []));
         else throw new Error(`Unknown call: ${m.name}`);
@@ -103,10 +111,10 @@ export function connectPanel({ tabs, tabId, onState, onDisconnect = () => {} }) 
   const page = {
     get provider() { return provider; },
     ...Object.fromEntries(PAGE_CALLS.map(n => [n, (...args) => call(n, args)])),
-    async watchCapsule(onFound) {
+    async watchCapsule(onFound, opts) {
       const id = seq + 1; // call() takes this id
       capsuleCbs.set(id, onFound);
-      try { await call('watchCapsule'); } catch (e) { capsuleCbs.delete(id); throw e; }
+      try { await call('watchCapsule', opts ? [opts] : []); } catch (e) { capsuleCbs.delete(id); throw e; }
       return () => { capsuleCbs.delete(id); try { port.postMessage({ type: 'STOP_WATCH', id }); } catch (_) {} };
     }
   };

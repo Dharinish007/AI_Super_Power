@@ -20,7 +20,9 @@ export function badgeSender(counters = {}, ms = 250) {
   const flush = () => {
     timer = null;
     if (!pending) return;
-    chrome.runtime.sendMessage({ type: 'CONTEXT_UPDATED', payload: pending }).catch(() => {}); // Worker may be asleep
+    try {
+      Promise.resolve(chrome.runtime.sendMessage({ type: 'CONTEXT_UPDATED', payload: pending })).catch(() => {}); // Worker may be asleep
+    } catch (_) {}
     pending = null;
     counters.syncsSent = (counters.syncsSent || 0) + 1;
     timer = setTimeout(flush, ms); // Window stays open: a burst collapses into one trailing send

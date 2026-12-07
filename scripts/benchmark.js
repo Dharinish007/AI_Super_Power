@@ -133,11 +133,12 @@ async function main() {
         sendMessage: (m) => { if (m?.type === 'CONTEXT_UPDATED') window.__updates.push({ t: performance.now(), pct: m.payload.percentage, ready: !m.payload.awaitingData }); return Promise.resolve(); },
         onMessage: { addListener() {} }, getManifest: () => ({ version: 'bench' })
       } };
-      // Exact token count the widget shows (the pill's accessible label), e.g. "Context usage 12,345 tokens, ..."
+      // Token readout shown inside the StripComponent shadow root (.d-title)
       window.__shownTokens = () => {
-        const label = document.getElementById('chatgpt-context-monitor-host')?.shadowRoot?.querySelector('.pill')?.getAttribute('aria-label') || '';
-        const m = label.match(/([0-9,]+) tokens/);
-        return m ? Number(m[1].replace(/,/g, '')) : null;
+        const label = document.getElementById('chatgpt-context-monitor-glance')?.shadowRoot?.querySelector('.d-title')?.textContent || '';
+        const m = label.match(/~?([0-9]+(?:[.][0-9]+)?)(K)?/i);
+        if (!m) return null;
+        return Math.round(Number(m[1]) * (m[2] ? 1000 : 1));
       };
       window.__t0 = performance.now();
       true
@@ -182,14 +183,15 @@ async function main() {
       for (let i = 0; i < 60; i++) {
         text += 'streamed words arrive here quickly with more detail and numbers 12345 ';
         md.textContent = text;
-        const sent = performance.now(); const len = text.length;
+        const sent = performance.now();
         post('STREAM_CHUNK', { conversationId: '${CONV}', messageId: ID, role: 'assistant', text, status: 'in_progress', streamKey: 'k1' });
-        // latency: until the token count the widget shows changes after this chunk (what the user sees)
+        // latency: until the widget display changes after this chunk (what the user sees)
         const shown = await new Promise(r => {
-          const el = document.getElementById('chatgpt-context-monitor-host').shadowRoot.querySelector('.pill');
-          const before = el.getAttribute('aria-label');
-          const mo = new MutationObserver(() => { if (el.getAttribute('aria-label') !== before) { mo.disconnect(); r(performance.now()); } });
-          mo.observe(el, { attributes: true, attributeFilter: ['aria-label'] });
+          const el = document.getElementById('chatgpt-context-monitor-glance')?.shadowRoot?.querySelector('.d-title');
+          if (!el) { r(null); return; }
+          const beforeText = el.textContent;
+          const mo = new MutationObserver(() => { if (el.textContent !== beforeText) { mo.disconnect(); r(performance.now()); } });
+          mo.observe(el, { childList: true, characterData: true, subtree: true });
           setTimeout(() => { mo.disconnect(); r(null); }, 1500);
         });
         if (shown !== null) lat.push(shown - sent);

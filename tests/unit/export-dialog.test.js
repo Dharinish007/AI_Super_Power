@@ -450,6 +450,53 @@ export async function runExportDialogTests() {
         ));
     }
 
+    // Test F: ChatGPT/Gemini PDF export uses OPEN_EXPORT_TAB when extension runtime is available + ?id= isolation
+    {
+      const sentMsgs = [];
+      const origChrome = globalThis.chrome;
+      globalThis.chrome = {
+        runtime: {
+          sendMessage(msg, cb) {
+            sentMsgs.push(msg);
+            cb?.({ success: true });
+          }
+        }
+      };
+      const cgDialog = new ExportDialog({
+        data: { title: 'CG PDF', provider: 'ChatGPT', model: 'gpt-4o', source: 'api', messages: [{ role: 'user', blocks: [createParagraphBlock('Hi')] }] },
+        defaultFormat: 'pdf'
+      });
+      cgDialog.executeExport();
+      globalThis.chrome = origChrome;
+      assert('ChatGPT PDF export uses OPEN_EXPORT_TAB when runtime is available',
+        sentMsgs.length === 1 && sentMsgs[0].type === 'OPEN_EXPORT_TAB');
+
+      // Per-id storage key isolation in export.js
+      const isoMap = new Map([
+        [`${EXPORT_STORAGE_KEY}:abc`, { html: '<html><body><p>One</p></body></html>', createdAt: Date.now() }],
+        [`${EXPORT_STORAGE_KEY}:xyz`, { html: '<html><body><p>Two</p></body></html>', createdAt: Date.now() }]
+      ]);
+      const isoStorage = {
+        async get(k) { return { [k]: isoMap.get(k) }; },
+        async remove(k) { isoMap.delete(k); }
+      };
+      const isoDoc = {
+        title: '', head: new MockElement('head'), body: new MockElement('body'),
+        getElementById: () => null, querySelector: () => null, importNode: (n) => n
+      };
+      const isoWin = {
+        location: { search: '?id=abc' },
+        DOMParser: class {
+          parseFromString() {
+            return { title: 'Iso', head: { querySelectorAll: () => [] }, body: { childNodes: [new MockElement('p')] } };
+          }
+        }
+      };
+      const resIso = await renderPendingExport({ storage: isoStorage, doc: isoDoc, win: isoWin });
+      assert('export.js isolates concurrent exports via ?id= query param',
+        resIso.ok === true && !isoMap.has(`${EXPORT_STORAGE_KEY}:abc`) && isoMap.has(`${EXPORT_STORAGE_KEY}:xyz`));
+    }
+
   } finally {
     globalThis.document = origDoc;
     globalThis.window = origWin;

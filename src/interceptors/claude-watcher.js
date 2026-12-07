@@ -42,15 +42,26 @@
     } catch (_) {}
   }
 
+  function parseResetMs(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw < 1e12 ? raw * 1000 : raw;
+    if (typeof raw === 'string' && raw.trim()) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) return n < 1e12 ? n * 1000 : n;
+      const ms = Date.parse(raw);
+      if (Number.isFinite(ms) && ms > 0) return ms;
+    }
+    return null;
+  }
+
   function toWindow(winObj) {
     if (!winObj || typeof winObj !== 'object') return null;
     const utilization = Number(winObj.utilization);
     if (!Number.isFinite(utilization)) return null;
-    const resetsAt = Number(winObj.resets_at ?? (winObj.resetTime ? winObj.resetTime / 1000 : null));
+    const resetTime = parseResetMs(winObj.resets_at ?? winObj.resetTime);
     const exceeded = winObj.status === 'exceeded_limit' || utilization >= 1;
     return {
       percentage: exceeded ? 100 : Math.min(99, Math.round(utilization * 100)),
-      resetTime: Number.isFinite(resetsAt) && resetsAt > 0 ? resetsAt * 1000 : null,
+      resetTime,
       utilization
     };
   }

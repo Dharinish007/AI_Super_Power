@@ -28,6 +28,7 @@ export class PreSendEstimator {
   }
 
   attach(inputElement) {
+    if (this._inputElement === inputElement) return;
     this.detach();
     if (!inputElement) return;
     this._inputElement = inputElement;

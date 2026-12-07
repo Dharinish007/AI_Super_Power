@@ -48,7 +48,7 @@ export function formatBlockToHtml(block) {
     }
 
     case 'heading': {
-      const lvl = Math.max(1, Math.min(6, block.level || 1));
+      const lvl = Math.max(1, Math.min(6, Math.round(Number(block.level) || 1)));
       const safe = escapeHtml(String(block.text || '').trim());
       return `<h${lvl} class="block-heading">${safe}</h${lvl}>`;
     }
@@ -174,7 +174,7 @@ export function toPrintHtml(data, options = {}) {
 
   // 2. Metadata Banner
   if (includeHeader) {
-    const isDomFallback = safeData.source === 'dom' || safeData.isPartial === true;
+    const isDomFallback = meta.sourceType === 'dom' || safeData.isPartial === true;
     const totalTurns = typeof safeData.authoritativeTurnCount === 'number'
       ? safeData.authoritativeTurnCount
       : messages.length;
@@ -223,7 +223,10 @@ export function toPrintHtml(data, options = {}) {
   } else {
     for (const msg of messages) {
       const role = (msg && msg.role) || 'assistant';
-      const roleLabel = role === 'user' ? 'User' : escapeHtml(provider || 'Assistant');
+      const roleLabel = role === 'user' ? 'User'
+        : role === 'system' ? 'System'
+        : role === 'tool' ? 'Tool Output'
+        : escapeHtml(provider || 'Assistant');
       const timeStr = msg && msg.createdAt ? new Date(msg.createdAt).toLocaleTimeString() : '';
       const blocks = Array.isArray(msg && msg.blocks) ? msg.blocks : [];
 

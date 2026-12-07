@@ -1,6 +1,22 @@
 export const EXPORT_STORAGE_KEY = 'export:pending';
 export const EXPORT_TTL_MS = 5 * 60 * 1000;
 
+function stripUnsafeNodes(node) {
+  if (!node || typeof node !== 'object') return;
+  if (node.tagName && String(node.tagName).toLowerCase() === 'script') {
+    node.remove?.();
+    return;
+  }
+  if (node.attributes && typeof node.removeAttribute === 'function') {
+    for (const attr of Array.from(node.attributes)) {
+      if (/^on/i.test(attr.name)) node.removeAttribute(attr.name);
+    }
+  }
+  if (node.childNodes) {
+    for (const child of Array.from(node.childNodes)) stripUnsafeNodes(child);
+  }
+}
+
 /**
  * Reads pending export HTML from chrome.storage.session, clears the key immediately,
  * renders the document cleanly into the extension page, and binds the Print button.
@@ -20,13 +36,16 @@ export async function renderPendingExport({
     return { ok: false, reason: 'no_storage' };
   }
 
+  const exportId = win?.location?.search ? new URLSearchParams(win.location.search).get('id') : null;
+  const storageKey = exportId ? `${EXPORT_STORAGE_KEY}:${exportId}` : EXPORT_STORAGE_KEY;
+
   let entry;
   try {
-    const res = await storage.get(EXPORT_STORAGE_KEY);
-    entry = res ? res[EXPORT_STORAGE_KEY] : null;
+    const res = await storage.get(storageKey);
+    entry = res ? res[storageKey] : null;
   } finally {
     if (typeof storage.remove === 'function') {
-      await storage.remove(EXPORT_STORAGE_KEY).catch(() => {});
+      await storage.remove(storageKey).catch(() => {});
     }
   }
 
@@ -55,6 +74,8 @@ export async function renderPendingExport({
     if (doc.body && parsed.body) {
       doc.body.textContent = '';
       for (const child of Array.from(parsed.body.childNodes)) {
+        if (child?.tagName && String(child.tagName).toLowerCase() === 'script') continue;
+        stripUnsafeNodes(child);
         doc.body.appendChild(doc.importNode ? doc.importNode(child, true) : child.cloneNode(true));
       }
     }

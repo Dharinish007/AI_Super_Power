@@ -755,6 +755,28 @@ export async function runProvidersTests() {
     assert('Manifest: ChatGPT network interceptor stays ChatGPT-only', interceptor.matches.every(h => /chatgpt\.com|chat\.openai\.com/.test(h)));
     assert('Bundle selects the adapter by hostname and keeps ChatGPT prefetch',
       /providerForHost\(location\.hostname\)[\s\S]*if \(!provider\) coordinator\.prefetch\(\)/.test(fs.readFileSync(path.join(root, 'content/content-script.js'), 'utf8')));
+
+    // Regression: ClaudeProvider.parseUsage distinguishes percent=1 (1%) from utilization=1 (100%)
+    {
+      const p1 = ClaudeProvider.parseUsage({ limits: [{ kind: 'session', percent: 1, resets_at: '2026-12-01T10:00:00Z' }] });
+      const u1 = ClaudeProvider.parseUsage({ limits: [{ kind: 'session', utilization: 1, resets_at: '2026-12-01T10:00:00Z' }] });
+      assert('ClaudeProvider.parseUsage keeps percent: 1 as 1% and utilization: 1 as 100%',
+        p1[0]?.percent === 1 && u1[0]?.percent === 100);
+    }
+
+    // Regression: ProviderCoordinator._listenForLimits does not attach listener on Gemini (no crash on message without source)
+    {
+      let attached = false;
+      const prevWin = globalThis.window;
+      globalThis.window = {
+        addEventListener() { attached = true; },
+        removeEventListener() {}
+      };
+      const gemCoord = new ProviderCoordinator(GeminiProvider);
+      gemCoord._listenForLimits();
+      globalThis.window = prevWin;
+      assert('ProviderCoordinator._listenForLimits skips attaching message listener when provider lacks limitStreamSource', !attached);
+    }
   } finally {
     Object.assign(globalThis, saved);
   }

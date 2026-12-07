@@ -114,6 +114,7 @@ export class RequestObserver {
           break;
 
         case 'TOOL_INVOKED':
+          if (this._isForeign(payload)) break;
           this._handleToolInvoked(payload);
           break;
 

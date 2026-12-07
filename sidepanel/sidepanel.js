@@ -166,6 +166,543 @@ async function migrateSettings(area) {
 }
 
 
+  // --- src/ui/shared/dom.js ---
+  /**
+ * Context Monitor - shared DOM helpers and components (h, icons, Section, RowList, HiddenStack, formatters).
+ * Moved out of overlay-ui.js so the widgets and the side panel build the same DOM. No dependencies.
+ */
+
+const ICONS = {
+  chevron: 'M4 6l4 4 4-4',
+  refresh: 'M13 8a5 5 0 1 1-1.5-3.55M13 2.5v3h-3',
+  copy: 'M5.5 5.5V3.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-2M2.5 6.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1z',
+  gear: 'M6.5 1.5h3l.4 1.5a5 5 0 0 1 1.2.7l1.5-.5 2.1 2.1-.5 1.5c.3.4.5.8.7 1.2l1.5.4v3l-1.5.4a5 5 0 0 1-.7 1.2l.5 1.5-2.1 2.1-1.5-.5a5 5 0 0 1-1.2.7l-.4 1.5h-3l-.4-1.5a5 5 0 0 1-1.2-.7l-1.5.5-2.1-2.1.5-1.5a5 5 0 0 1-.7-1.2l-1.5-.4v-3l1.5-.4a5 5 0 0 1 .7-1.2l-.5-1.5 2.1-2.1 1.5.5a5 5 0 0 1 1.2-.7l.4-1.5zM8 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z',
+  export: 'M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2M8 2v7.5M5 6.5l3 3 3-3'
+};
+
+const fmtK = (n) => {
+  if (n === null || n === undefined) return '—';
+  if (n < 1000) return String(n);
+  if (n < 1e6) return `${(Math.round(n / 100) / 10).toString().replace(/\.0$/, '')}K`;
+  return `${(Math.round(n / 1e4) / 100).toString()}M`;
+};
+const fmtInt = (n) => (n === null || n === undefined ? '—' : Math.round(n).toLocaleString());
+const tone = (p) => (p === null || p === undefined ? '' : p > 85 ? 'bad' : p >= 60 ? 'warn' : '');
+const levelName = (lvl) => (lvl ? lvl.charAt(0) + lvl.slice(1).toLowerCase() : 'Low');
+const reducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+function h(tag, cls, parent, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  if (parent) parent.appendChild(n);
+  return n;
+}
+/** Writes only when the value changed: identical updates cause no DOM mutation. */
+const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+const setClass = (node, cls) => { if (node.className !== cls) node.className = cls; };
+const setAttr = (node, name, value) => { if (node.getAttribute(name) !== value) node.setAttribute(name, value); };
+const show = (node, visible) => { node.classList.toggle('hide', !visible); };
+
+/** Stroked 16x16 icon. */
+function icon(parent, d) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(NS, 'path');
+  path.setAttribute('d', d);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.6');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.appendChild(path);
+  parent.appendChild(svg);
+  return { svg, path };
+}
+
+function iconButton(parent, d, label) {
+  const b = h('button', 'ib', parent);
+  b.type = 'button';
+  b.setAttribute('aria-label', label);
+  b.dataset.tip = label;
+  return { b, ...icon(b, d) };
+}
+
+/** The single "≈" badge (estimated / unverified / unknown), explained in a tooltip. */
+function approx(parent, tip, mark = '≈') {
+  const s = h('span', 'approx', parent, mark);
+  s.dataset.tip = tip;
+  s.setAttribute('aria-label', tip);
+  s.tabIndex = 0;
+  return s;
+}
+const TAG_TIPS = {
+  EXACT: 'Exact: counted from the full conversation',
+  OBSERVED: 'Observed: read directly from the page',
+  ESTIMATED: 'Estimated: not reported by the site',
+  UNKNOWN: 'Not measurable from the page',
+  UNVERIFIED: 'Window from our limits table, not confirmed for this plan'
+};
+
+/** "28% · resets in 3h 57m" / "5 left · resets in 30d" / "limit reached", or a note before the site reports it. */
+const limitText = (l) => {
+  if (l.note && (l.percent === null || l.percent === undefined)) return l.note;
+  const reset = l.resetIn ? ` · resets in ${l.resetIn}` : '';
+  if (l.key === 'limit') return `limit reached${reset}`;
+  if (l.remaining !== undefined && l.remaining !== null) return `${l.blocked ? 'used up' : `${l.remaining} left`}${reset}`;
+  if (l.percent === null || l.percent === undefined) return l.note || 'updates after your next message';
+  const est = l.estimated ? '≈ ' : '';
+  return `${est}${l.percent}%${reset}`;
+};
+/** Headline limit: the session, else anything used up, else the allowance closest to running out. */
+const headlineLimit = (limits = []) => limits.find(l => l.key === 'session') || limits.find(l => l.blocked) ||
+  limits.filter(l => typeof l.remaining === 'number').sort((a, b) => a.remaining - b.remaining)[0] || null;
+
+/** Collapsible section; closed by default, open state survives updates (DOM is built once). */
+function Section(parent, title) {
+  const el = h('section', 'sec', parent);
+  const head = h('button', 'sec-h', el);
+  head.type = 'button';
+  h('span', null, head, title);
+  icon(head, ICONS.chevron);
+  head.setAttribute('aria-expanded', 'false');
+  const body = h('div', 'sec-b', el);
+  body.hidden = true;
+  head.addEventListener('click', () => {
+    const open = head.getAttribute('aria-expanded') !== 'true';
+    head.setAttribute('aria-expanded', String(open));
+    body.hidden = !open;
+  });
+  return { el, body };
+}
+
+/** Label/value rows; rebuilt only when the rows change. */
+function RowList(parent) {
+  const el = h('div', null, parent);
+  let signature = null;
+  return {
+    update(rows) {
+      const next = JSON.stringify(rows);
+      if (next === signature) return;
+      signature = next;
+      el.textContent = '';
+      for (const r of rows) {
+        const row = h('div', 'row', el);
+        h('span', 'k', row, r.label);
+        const v = h('span', 'v', row, r.value);
+        if (r.tip) approx(v, r.tip, r.mark);
+      }
+    }
+  };
+}
+
+/**
+ * Hidden context as one stacked bar (counted items, exact tokens on hover) plus a legend. Each legend
+ * entry opens that item's text. Items not counted are listed but left out of the bar.
+ */
+function HiddenStack(parent) {
+  const bar = h('div', 'stack', parent);
+  bar.setAttribute('role', 'img');
+  const legend = h('div', null, parent);
+  let signature = null;
+  return {
+    update(items) {
+      const next = JSON.stringify(items);
+      if (next === signature) return;
+      signature = next;
+      const open = new Set([...legend.querySelectorAll('.leg[aria-expanded="true"]')].map(b => b.dataset.key));
+      bar.textContent = '';
+      legend.textContent = '';
+      const counted = items.filter(i => i.note !== 'not counted' && i.tokens > 0);
+      const total = counted.reduce((n, i) => n + i.tokens, 0);
+      bar.setAttribute('aria-label', `Hidden context: ${total.toLocaleString()} tokens in ${counted.length} parts`);
+      items.forEach((it, idx) => {
+        const color = `var(--s${(idx % 8) + 1})`;
+        const est = it.note === 'estimate';
+        const off = it.note === 'not counted';
+        if (!off && it.tokens > 0) {
+          const seg = h('i', null, bar);
+          seg.style.flex = `${it.tokens} 0 0`;
+          seg.style.background = color;
+          seg.dataset.tip = `${it.label}: ${est ? '≈' : ''}${it.tokens.toLocaleString()} tokens`;
+        }
+        const key = `${idx}:${it.label}`;
+        const row = h('button', 'leg', legend);
+        row.type = 'button';
+        row.dataset.key = key;
+        const sw = h('span', `sw${off ? ' off' : ''}`, row);
+        sw.style.background = color;
+        h('span', 'l', row, it.label);
+        h('span', 't', row, `${est ? '≈' : ''}${it.tokens.toLocaleString()}${off ? ' · not counted' : ''}`);
+        const pre = h('pre', null, legend, it.text || '(no text)');
+        const isOpen = open.has(key);
+        row.setAttribute('aria-expanded', String(isOpen));
+        pre.hidden = !isOpen;
+        row.addEventListener('click', () => {
+          const o = row.getAttribute('aria-expanded') !== 'true';
+          row.setAttribute('aria-expanded', String(o));
+          pre.hidden = !o;
+        });
+      });
+    }
+  };
+}
+
+function textButton(parent, label, onClick, cls = 'btn') {
+  const b = h('button', cls, parent, label);
+  b.type = 'button';
+  if (onClick) b.addEventListener('click', onClick);
+  return b;
+}
+
+/** Saves text as a file named `<base>-YYYY-MM-DD.<ext>` (a plain download: no permission needed). */
+function download(parent, base, ext, text, type = 'text/plain') {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = h('a', null, parent);
+  a.href = url;
+  a.download = `${base}-${new Date().toISOString().slice(0, 10)}.${ext}`;
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+
+  // --- src/engine/export/types.js ---
+  /**
+ * Context Monitor - Chat Export Types and Contracts
+ *
+ * Defines the canonical normalized data model for conversation exports.
+ * Completely headless, DOM-free, and platform-agnostic.
+ *
+ * @typedef {'user'|'assistant'|'system'|'tool'} MessageRole
+ *
+ * @typedef {'paragraph'|'heading'|'code'|'table'|'list'|'blockquote'|'attachment'|'unknown'} BlockType
+ *
+ * @typedef {Object} ParagraphBlock
+ * @property {'paragraph'} type
+ * @property {string} text
+ *
+ * @typedef {Object} HeadingBlock
+ * @property {'heading'} type
+ * @property {1|2|3|4|5|6} level
+ * @property {string} text
+ *
+ * @typedef {Object} CodeBlock
+ * @property {'code'} type
+ * @property {string} code
+ * @property {string} [language]
+ * @property {string} [filename]
+ *
+ * @typedef {Object} TableBlock
+ * @property {'table'} type
+ * @property {string[]} headers
+ * @property {string[][]} rows
+ * @property {string} [caption]
+ *
+ * @typedef {Object} ListBlock
+ * @property {'list'} type
+ * @property {boolean} ordered
+ * @property {string[]} items
+ *
+ * @typedef {Object} BlockquoteBlock
+ * @property {'blockquote'} type
+ * @property {string} text
+ *
+ * @typedef {Object} AttachmentBlock
+ * @property {'attachment'} type
+ * @property {string} name
+ * @property {string} [mimeType]
+ * @property {string} [extractedText]
+ * @property {boolean} [hasUnknownContent]
+ *
+ * @typedef {Object} UnknownBlock
+ * @property {'unknown'} type
+ * @property {string} [rawType]
+ * @property {string} summary
+ * @property {string} [rawSnippet]
+ *
+ * @typedef {ParagraphBlock|HeadingBlock|CodeBlock|TableBlock|ListBlock|BlockquoteBlock|AttachmentBlock|UnknownBlock} Block
+ *
+ * @typedef {Object} Message
+ * @property {string} id
+ * @property {MessageRole} role
+ * @property {number|null} createdAt
+ * @property {string|null} [model]
+ * @property {Block[]} blocks
+ * @property {boolean} [isStreaming]
+ *
+ * @typedef {Object} ConversationExportData
+ * @property {string|null} conversationId
+ * @property {string} title
+ * @property {'Claude'|'Gemini'|'ChatGPT'} provider
+ * @property {string|null} model
+ * @property {'api'|'dom'} source
+ * @property {number} exportedAt
+ * @property {Message[]} messages
+ */
+
+/**
+ * Creates a ParagraphBlock.
+ * @param {string} text
+ * @returns {ParagraphBlock}
+ */
+function createParagraphBlock(text) {
+  return {
+    type: 'paragraph',
+    text: String(text || '')
+  };
+}
+
+/**
+ * Creates a HeadingBlock.
+ * @param {number} level
+ * @param {string} text
+ * @returns {HeadingBlock}
+ */
+function createHeadingBlock(level, text) {
+  const lvl = Math.max(1, Math.min(6, Math.round(Number(level) || 1)));
+  return {
+    type: 'heading',
+    level: /** @type {1|2|3|4|5|6} */ (lvl),
+    text: String(text || '').trim()
+  };
+}
+
+/**
+ * Creates a CodeBlock.
+ * @param {string} code
+ * @param {string} [language]
+ * @param {string} [filename]
+ * @returns {CodeBlock}
+ */
+function createCodeBlock(code, language = '', filename = '') {
+  return {
+    type: 'code',
+    code: String(code || ''),
+    language: language ? String(language).toLowerCase().trim() : undefined,
+    filename: filename ? String(filename).trim() : undefined
+  };
+}
+
+/**
+ * Creates a TableBlock.
+ * @param {string[]} headers
+ * @param {string[][]} rows
+ * @param {string} [caption]
+ * @returns {TableBlock}
+ */
+function createTableBlock(headers = [], rows = [], caption = '') {
+  const normHeaders = Array.isArray(headers) ? headers.map(h => String(h || '').trim()) : [];
+  const normRows = Array.isArray(rows)
+    ? rows.map(r => (Array.isArray(r) ? r.map(c => String(c || '').trim()) : []))
+    : [];
+  return {
+    type: 'table',
+    headers: normHeaders,
+    rows: normRows,
+    caption: caption ? String(caption).trim() : undefined
+  };
+}
+
+/**
+ * Creates a ListBlock.
+ * @param {string[]} items
+ * @param {boolean} [ordered=false]
+ * @returns {ListBlock}
+ */
+function createListBlock(items = [], ordered = false) {
+  const normItems = Array.isArray(items) ? items.map(i => String(i || '').trim()) : [];
+  return {
+    type: 'list',
+    ordered: Boolean(ordered),
+    items: normItems
+  };
+}
+
+/**
+ * Creates a BlockquoteBlock.
+ * @param {string} text
+ * @returns {BlockquoteBlock}
+ */
+function createBlockquoteBlock(text) {
+  return {
+    type: 'blockquote',
+    text: String(text || '').trim()
+  };
+}
+
+/**
+ * Creates an AttachmentBlock.
+ * @param {string} name
+ * @param {string} [extractedText]
+ * @param {string} [mimeType]
+ * @param {boolean} [hasUnknownContent=false]
+ * @returns {AttachmentBlock}
+ */
+function createAttachmentBlock(name, extractedText = '', mimeType = '', hasUnknownContent = false) {
+  return {
+    type: 'attachment',
+    name: String(name || 'attachment'),
+    mimeType: mimeType ? String(mimeType) : undefined,
+    extractedText: extractedText ? String(extractedText) : undefined,
+    hasUnknownContent: Boolean(hasUnknownContent)
+  };
+}
+
+/**
+ * Creates an UnknownBlock. Ensures content is NEVER silently dropped.
+ * @param {string} summary Human-readable description
+ * @param {string} [rawType] Original raw tag or discriminator
+ * @param {string} [rawSnippet] Truncated sample text/code
+ * @returns {UnknownBlock}
+ */
+function createUnknownBlock(summary, rawType = 'unknown', rawSnippet = '') {
+  return {
+    type: 'unknown',
+    summary: String(summary || 'Unsupported content block'),
+    rawType: rawType ? String(rawType) : 'unknown',
+    rawSnippet: rawSnippet ? String(rawSnippet).slice(0, 500) : undefined
+  };
+}
+
+/**
+ * Creates a normalized Message.
+ * @param {Object} options
+ * @param {string} options.id
+ * @param {MessageRole} options.role
+ * @param {Block[]} [options.blocks]
+ * @param {number|null} [options.createdAt]
+ * @param {string|null} [options.model]
+ * @param {boolean} [options.isStreaming]
+ * @returns {Message}
+ */
+function createMessage(options) {
+  return {
+    id: String(options?.id || `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`),
+    role: options?.role || 'assistant',
+    createdAt: typeof options?.createdAt === 'number' ? options.createdAt : null,
+    model: options?.model || null,
+    blocks: Array.isArray(options?.blocks) ? options.blocks : [],
+    isStreaming: Boolean(options?.isStreaming)
+  };
+}
+
+/**
+ * Creates a normalized ConversationExportData container.
+ * @param {Object} options
+ * @param {string|null} [options.conversationId]
+ * @param {string} [options.title]
+ * @param {'Claude'|'Gemini'|'ChatGPT'} [options.provider]
+ * @param {string|null} [options.model]
+ * @param {'api'|'dom'} [options.source]
+ * @param {number} [options.exportedAt]
+ * @param {Message[]} [options.messages]
+ * @returns {ConversationExportData}
+ */
+function createConversationExportData(options = {}) {
+  return {
+    conversationId: options.conversationId || null,
+    title: String(options.title || 'Conversation Export').trim(),
+    provider: options.provider || 'Claude',
+    model: options.model || null,
+    source: options.source === 'dom' ? 'dom' : 'api',
+    exportedAt: typeof options.exportedAt === 'number' ? options.exportedAt : Date.now(),
+    messages: Array.isArray(options.messages) ? options.messages : []
+  };
+}
+
+/**
+ * Validates that an object conforms to ConversationExportData shape.
+ * @param {unknown} data
+ * @returns {boolean}
+ */
+function isConversationExportData(data) {
+  if (!data || typeof data !== 'object') return false;
+  const d = /** @type {ConversationExportData} */ (data);
+  return (
+    typeof d.title === 'string' &&
+    typeof d.provider === 'string' &&
+    (d.source === 'api' || d.source === 'dom') &&
+    typeof d.exportedAt === 'number' &&
+    Array.isArray(d.messages)
+  );
+}
+
+const EXPORT_EVIDENCE_TYPES = new Set(['EXACT', 'OBSERVED', 'ESTIMATED', 'UNKNOWN']);
+
+/**
+ * Resolves consistent provider, model, source, and evidence labels across all export paths
+ * (ExportDialog, side panel Export Chat, and checkpoint export).
+ * @param {Object} [meta]
+ * @returns {{
+ *   provider: string,
+ *   model: string,
+ *   sourceType: 'api'|'dom'|'unknown',
+ *   sourceLabel: string,
+ *   evidenceType: 'EXACT'|'OBSERVED'|'ESTIMATED'|'UNKNOWN',
+ *   usageEstimated: boolean
+ * }}
+ */
+function resolveExportMeta(meta = {}) {
+  const provider = meta.provider || 'AI Assistant';
+  const model = meta.model || 'Unknown';
+  const rawSource = String(meta.source || '').toLowerCase();
+  const isDom = rawSource === 'dom' || rawSource.startsWith('dom_') || rawSource.startsWith('page text') || meta.isPartial === true;
+  const isApi = !isDom && (rawSource === 'api' || rawSource === 'authoritative' || rawSource.startsWith('full conversation'));
+  const sourceType = isDom ? 'dom' : (isApi ? 'api' : 'unknown');
+  const sourceLabel = sourceType === 'dom'
+    ? 'Page Text (DOM Fallback)'
+    : (sourceType === 'api' ? 'Authoritative API' : (meta.source ? String(meta.source) : 'Page Text (DOM Fallback)'));
+
+  const explicitEv = EXPORT_EVIDENCE_TYPES.has(meta.evidenceType)
+    ? meta.evidenceType
+    : (EXPORT_EVIDENCE_TYPES.has(meta.usageEvidenceType) ? meta.usageEvidenceType : null);
+  const defaultEv = meta.defaultEvidenceType && EXPORT_EVIDENCE_TYPES.has(meta.defaultEvidenceType)
+    ? meta.defaultEvidenceType
+    : (sourceType === 'api' || sourceType === 'dom' ? 'OBSERVED' : 'UNKNOWN');
+  const evidenceType = explicitEv || defaultEv;
+
+  return {
+    provider,
+    model,
+    sourceType,
+    sourceLabel,
+    evidenceType,
+    usageEstimated: evidenceType !== 'EXACT'
+  };
+}
+
+/**
+ * Counts total blocks and unsupported blocks in export data.
+ * @param {ConversationExportData} data
+ * @returns {{ totalBlocks: number, unknownBlocks: number, tableCount: number, messageCount: number }}
+ */
+function summarizeExportData(data) {
+  let totalBlocks = 0;
+  let unknownBlocks = 0;
+  let tableCount = 0;
+  const messages = Array.isArray(data?.messages) ? data.messages : [];
+  for (const m of messages) {
+    const blocks = Array.isArray(m?.blocks) ? m.blocks : [];
+    totalBlocks += blocks.length;
+    for (const b of blocks) {
+      if (b.type === 'unknown') unknownBlocks++;
+      if (b.type === 'table') tableCount++;
+    }
+  }
+  return {
+    totalBlocks,
+    unknownBlocks,
+    tableCount,
+    messageCount: messages.length
+  };
+}
+
+
   // --- src/ui/widget/widget-state.js ---
   /**
  * Context Monitor - Widget View State
@@ -540,10 +1077,13 @@ function widgetFields(vm, fields) {
 
 const CAPSULE_START = '=== CAPSULE START ===';
 const CAPSULE_END = '=== CAPSULE END ===';
+const CAPSULE_MARKERS = Object.freeze({ start: CAPSULE_START, end: CAPSULE_END });
 const CAPSULE_MAX_SELECTION = 4000;
 const CAPSULES_KEY = 'capsules';
 const SKILLS_KEY = 'skills';
 const CAPSULE_HANDOFF_KEY = 'capsuleHandoff';
+/** Memory categories (src/core/memory.js); the shared store keeps `category` / `key` only when valid. */
+const MEMORY_CATEGORIES = ['profile', 'preference', 'project', 'instruction', 'skill', 'decision', 'other'];
 // Hand-off conversation size: ~15K tokens, fits even Gemini's free 32K window with room for the reply
 const CAPSULE_MAX_TRANSCRIPT = 60000;
 const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
@@ -704,8 +1244,9 @@ function buildQuickCapsule(messages) {
  * @returns {Promise<{ title: string, body: string }|null>}
  */
 async function quickCapsule(selection, getTranscript) {
-  return selection
-    ? { title: selection.split('\n').find(l => l.trim()).trim().slice(0, 60), body: selection }
+  const firstLine = typeof selection === 'string' ? selection.split('\n').find(l => l.trim()) : null;
+  return firstLine
+    ? { title: firstLine.trim().slice(0, 60), body: selection }
     : buildQuickCapsule(await getTranscript());
 }
 
@@ -729,15 +1270,16 @@ async function clearHandoff(area) {
 
 /**
  * @param {string} text Reply text
- * @param {{ loose?: boolean }} [opts] loose: no markers needed (the whole reply is the Capsule)
+ * @param {{ loose?: boolean, markers?: { start: string, end: string } }} [opts] loose: no markers needed
+ *   (the whole reply is the Capsule); markers: other START / END lines (Memory's Learn reply)
  * @returns {{ title: string, body: string }|null} null when there is no complete Capsule
  */
-function parseCapsule(text, { loose = false } = {}) {
+function parseCapsule(text, { loose = false, markers = CAPSULE_MARKERS } = {}) {
   const src = String(text || '').replace(/\r\n?/g, '\n');
-  const start = src.indexOf(CAPSULE_START);
-  const end = start < 0 ? -1 : src.indexOf(CAPSULE_END, start + CAPSULE_START.length);
+  const start = src.indexOf(markers.start);
+  const end = start < 0 ? -1 : src.indexOf(markers.end, start + markers.start.length);
   if (!loose && end < 0) return null; // No START, or the reply is still streaming
-  let body = src.slice(start < 0 ? 0 : start + CAPSULE_START.length, end < 0 ? undefined : end).trim();
+  let body = src.slice(start < 0 ? 0 : start + markers.start.length, end < 0 ? undefined : end).trim();
   // A fence the AI put inside the markers (opening and closing pair); fences in Key snippets stay
   const fence = body.match(/^(`{3,})[\w-]*\n/);
   if (fence && body.endsWith(`\n${fence[1]}`)) body = body.slice(fence[0].length, -fence[1].length - 1).trim();
@@ -769,12 +1311,13 @@ function latestReplyText(doc, replySelector) {
  * @param {Document} doc
  * @param {string} replySelector Matches assistant replies (never the user's prompt, which holds the markers too)
  * @param {string|null} [ignoreBody] Body of a Capsule already on the page before this one was asked for
+ * @param {{ start: string, end: string }} [markers] START / END lines to look for (default: Capsule's)
  */
-function readLatestCapsule(doc, replySelector, ignoreBody = null) {
+function readLatestCapsule(doc, replySelector, ignoreBody = null, markers = CAPSULE_MARKERS) {
   if (!doc || !replySelector) return null;
   const replies = doc.querySelectorAll(replySelector);
   for (let i = replies.length - 1; i >= Math.max(0, replies.length - CAPSULE_REPLIES_SCANNED); i--) {
-    const capsule = parseCapsule(replies[i].innerText || replies[i].textContent);
+    const capsule = parseCapsule(replies[i].innerText || replies[i].textContent, { markers });
     if (capsule) return capsule.body === ignoreBody ? null : capsule;
   }
   return null;
@@ -835,6 +1378,21 @@ const STARTER_SKILLS = [
 
 const newCapsuleId = () => (globalThis.crypto?.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
 
+/** Memory key "category.topic-with-dashes" (topic <= 40 characters), or null. */
+function normalizeMemoryKey(input) {
+  if (typeof input !== 'string') return null;
+  const [cat, ...rest] = input.trim().toLowerCase().split('.');
+  const topic = rest.join('-').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  return MEMORY_CATEGORIES.includes(cat) && topic ? `${cat}.${topic}` : null;
+}
+
+/** Memory-only fields: given ones replace, missing ones are kept; absent when never set (Capsules, Skills). */
+function memoryFields(c, old = null) {
+  const category = MEMORY_CATEGORIES.includes(c?.category) ? c.category : old?.category;
+  const key = c?.key !== undefined ? normalizeMemoryKey(c.key) : old?.key;
+  return { ...(category ? { category } : {}), ...(key ? { key } : {}) };
+}
+
 const STORE_WRITE_QUEUES = new WeakMap();
 
 function enqueueStoreWrite(area, key, fn) {
@@ -857,13 +1415,16 @@ function enqueueStoreWrite(area, key, fn) {
 class CapsuleStore {
   /**
    * @param {{ get: Function, set: Function }} area chrome.storage.local (or a fake with the same API)
-   * @param {{ key?: string, noun?: string }} [opts] Storage key and item name ('Capsule' / 'Skill') for
-   *   defaults, errors and the export file
+   * @param {{ key?: string, noun?: string, plural?: string, reject?: ((item: Object) => string|null)|null }} [opts]
+   *   Storage key, item name ('Capsule' / 'Skill' / 'Memory') and its plural for defaults, errors and the
+   *   export file; `reject` refuses an item (save throws its message, import skips it)
    */
-  constructor(area, { key = CAPSULES_KEY, noun = 'Capsule' } = {}) {
+  constructor(area, { key = CAPSULES_KEY, noun = 'Capsule', plural = `${noun}s`, reject = null } = {}) {
     this.area = area;
     this.key = key;
     this.noun = noun;
+    this.plural = plural;
+    this.reject = reject;
   }
 
   _enqueue(fn) {
@@ -893,7 +1454,8 @@ class CapsuleStore {
     return this._enqueue(async () => {
       const list = await this.list();
       const now = Date.now();
-      const i = capsule.id ? list.findIndex(c => c.id === capsule.id) : -1;
+      let i = capsule.id ? list.findIndex(c => c.id === capsule.id) : -1;
+      if (i < 0 && typeof capsule.match === 'function') i = list.findIndex(capsule.match);
       const old = i >= 0 ? list[i] : null;
       const item = {
         id: old ? old.id : newCapsuleId(),
@@ -904,9 +1466,12 @@ class CapsuleStore {
         tags: normalizeTags(capsule.tags ?? old?.tags),
         project: normalizeProject(capsule.project !== undefined ? capsule.project : old?.project),
         pinned: Boolean(capsule.pinned ?? old?.pinned),
+        ...memoryFields(capsule, old),
         createdAt: old ? old.createdAt : now,
         updatedAt: now
       };
+      const why = this.reject?.(item);
+      if (why) throw new Error(why);
       if (i >= 0) list[i] = item; else list.unshift(item);
       await this.area.set({ [this.key]: list });
       return item;
@@ -941,7 +1506,7 @@ class CapsuleStore {
   async importMany(json, now = Date.now()) {
     return this._enqueue(async () => {
       let data;
-      const wrong = `Not a ${this.noun}s file`;
+      const wrong = `Not a ${this.plural} file`;
       try { data = JSON.parse(json); } catch (e) { throw new Error(wrong, { cause: e }); }
       const items = Array.isArray(data) ? data : data?.[this.key];
       if (!Array.isArray(items)) throw new Error(wrong);
@@ -951,7 +1516,7 @@ class CapsuleStore {
       for (const raw of items) {
         const c = normalizeCapsule(raw, now, this.noun);
         const i = c ? byId.get(c.id) : undefined;
-        if (!c || (i !== undefined && !(c.updatedAt > list[i].updatedAt))) { counts.skipped++; continue; }
+        if (!c || this.reject?.(c) || (i !== undefined && !(c.updatedAt > list[i].updatedAt))) { counts.skipped++; continue; }
         if (i !== undefined) { list[i] = c; counts.updated++; } else { byId.set(c.id, list.length); list.push(c); counts.added++; }
       }
       list.sort((a, b) => b.createdAt - a.createdAt);
@@ -963,7 +1528,7 @@ class CapsuleStore {
 
 /** Export file text: every Capsule (or Skill: key 'skills'), newest first. */
 function exportCapsules(list, key = CAPSULES_KEY) {
-  return JSON.stringify({ app: 'ai-context-monitor', version: 1, exportedAt: Date.now(), [key]: list }, null, 2);
+  return JSON.stringify({ app: 'ai-super-powers', version: 1, exportedAt: Date.now(), [key]: list }, null, 2);
 }
 
 /**
@@ -983,6 +1548,7 @@ function normalizeCapsule(raw, now = Date.now(), noun = 'Capsule') {
     tags: normalizeTags(raw.tags),
     project: normalizeProject(raw.project),
     pinned: raw.pinned === true,
+    ...memoryFields(raw),
     createdAt,
     updatedAt: Math.max(createdAt, time(raw.updatedAt))
   };
@@ -1149,6 +1715,183 @@ async function captureCapsule({ method, page, store, onStatus }) {
 }
 
 
+  // --- src/core/memory.js ---
+  /**
+ * AI Super Powers - Memory
+ *
+ * Short facts about the user, shared by every AI: added by hand, or learned from a chat (the AI lists
+ * facts, the user approves each one in the inbox). Stored by the shared CapsuleStore under MEMORIES_KEY.
+ *
+ *   looksSecret / memoryReject   never store keys, passwords, tokens or card numbers
+ *   buildMemoryPrompt            Learn: text placed in the chat box (the user presses Enter)
+ *   parseMemories                facts from the reply between the MEMORY markers
+ *   readInbox / addToInbox / …   learned facts waiting for ✅ / ❌
+ *   approveMemory                saves a fact; the same key replaces the stored memory
+ *   formatMemoriesForInsert      what Inject puts in the chat box
+ */
+
+
+
+let inboxSeq = 0;
+
+const MEMORIES_KEY = 'memories';
+const MEMORY_INBOX_KEY = 'memoryInbox';
+const MEMORY_MARKERS = Object.freeze({ start: '=== MEMORY START ===', end: '=== MEMORY END ===' });
+const MEMORY_MAX = 500;
+const INBOX_MAX = 50;
+const PROMPT_KEYS_MAX = 100;
+
+const SECRET_PATTERNS = [
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/, // OpenAI / Stripe-style keys
+  /\bAKIA[0-9A-Z]{16}\b/, // AWS access key id
+  /\bgh[pousr]_[A-Za-z0-9]{30,}/, // GitHub tokens
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/, // Slack tokens
+  /\bAIza[0-9A-Za-z_-]{35}\b/, // Google API key
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/, // JWT
+  /\b(?:password|passwd|pwd|passcode|pin)\s*[:=]\s*\S+/i
+];
+
+/** A 13-19 digit run (spaces / dashes allowed) that passes the Luhn check: a card number. */
+function hasCardNumber(text) {
+  for (const m of text.matchAll(/\b\d(?:[ -]?\d){12,18}\b/g)) {
+    const d = m[0].replace(/\D/g, '');
+    let sum = 0;
+    for (let i = 0; i < d.length; i++) {
+      let n = Number(d[d.length - 1 - i]);
+      if (i % 2) { n *= 2; if (n > 9) n -= 9; }
+      sum += n;
+    }
+    if (sum % 10 === 0) return true;
+  }
+  return false;
+}
+
+/** True when the text holds something that must never be stored (keys, tokens, passwords, cards). */
+function looksSecret(text) {
+  const s = String(text || '');
+  return SECRET_PATTERNS.some(r => r.test(s)) || hasCardNumber(s);
+}
+
+/** CapsuleStore `reject` hook for memories. */
+function memoryReject(item) {
+  if (looksSecret(item.body)) return 'Looks like a secret: not saved';
+  if (item.body.length > MEMORY_MAX) return `Memory is too long (${MEMORY_MAX} characters max)`;
+  return null;
+}
+
+/** The memories list in a chrome.storage area. */
+const memoryStore = (area) => new CapsuleStore(area, { key: MEMORIES_KEY, noun: 'Memory', plural: 'Memories', reject: memoryReject });
+
+/**
+ * Learn: asks the current AI to list lasting facts about the user, one per line, between the markers.
+ * @param {string} [selection] Chat text the user selected: only that part is used
+ * @param {string[]} [keys] Keys already stored: the AI reuses one when a fact changed
+ */
+function buildMemoryPrompt(selection = '', keys = []) {
+  const focus = String(selection || '').trim().slice(0, CAPSULE_MAX_SELECTION);
+  const known = (keys || []).slice(0, PROMPT_KEYS_MAX);
+  return [
+    'From this conversation, list facts about me (the user) that are worth remembering in future chats with any AI.',
+    ...(focus ? ['', 'Only from this part of the conversation:', '"""', focus, '"""'] : []),
+    '',
+    'Rules:',
+    '- Only lasting facts: who I am, my preferences, my projects and their tech, how I want answers, my skills, decisions I made.',
+    '- Not: one-off task details, things only true today, facts about other people, passwords, keys or other secrets.',
+    '- One short sentence per fact, about me ("Prefers short answers", "Building ShopEasy with React").',
+    `- category is one of: ${MEMORY_CATEGORIES.join(', ')}.`,
+    '- key is category.topic in lowercase with dashes, e.g. preference.favorite-fruit. The same topic always gets the same key.',
+    ...(known.length ? [`- If a fact updates one of these existing keys, reuse that key: ${known.join(', ')}`] : []),
+    '- If there is nothing worth remembering, write only "- none".',
+    '- Reply with only one code block fenced with four backticks (````), in exactly this format:',
+    '',
+    '````',
+    MEMORY_MARKERS.start,
+    '- category | key | fact',
+    MEMORY_MARKERS.end,
+    '````'
+  ].join('\n');
+}
+
+/**
+ * Facts from a Learn reply's body ("- category | key | fact" lines). Unknown categories become 'other',
+ * bad keys null; secrets, empty and over-long facts are dropped; a repeated key or text keeps the first.
+ * @returns {Array<{ category: string, key: string|null, text: string }>}
+ */
+function parseMemories(body) {
+  const out = [];
+  for (const line of String(body || '').split('\n')) {
+    const m = line.match(/^\s*(?:[-*•]|\d+[.)])?\s*(.+?)\s*\|\s*(.*?)\s*\|\s*(.+?)\s*$/);
+    if (!m || m[1].toLowerCase() === 'category') continue; // Not a fact, or the format line echoed back
+    const category = MEMORY_CATEGORIES.includes(m[1].toLowerCase()) ? m[1].toLowerCase() : 'other';
+    const key = normalizeMemoryKey(m[2]);
+    const text = m[3].replace(/^["'`]+|["'`]+$/g, '').trim();
+    if (!text || text.length > MEMORY_MAX || looksSecret(text)) continue;
+    if (out.some(f => (key && f.key === key) || f.text.toLowerCase() === text.toLowerCase())) continue;
+    out.push({ category, key, text });
+  }
+  return out;
+}
+
+/** @returns {Promise<Array<{ id: string, category: string, key: string|null, text: string, source: string, at: number }>>} newest first */
+async function readInbox(area) {
+  const list = (await area.get(MEMORY_INBOX_KEY))?.[MEMORY_INBOX_KEY];
+  return Array.isArray(list) ? list : [];
+}
+
+/**
+ * Adds learned facts to the inbox, newest first. A waiting fact with the same key or text is replaced;
+ * at most 50 are kept. ponytail: read-modify-write of one list, like CapsuleStore.
+ * @returns {Promise<number>} facts added
+ */
+async function addToInbox(area, facts, source, now = Date.now()) {
+  const same = (a, b) => (a.key && a.key === b.key) || a.text.toLowerCase() === b.text.toLowerCase();
+  const fresh = (facts || []).map((f, i) => ({ id: globalThis.crypto?.randomUUID ? crypto.randomUUID() : `${now.toString(36)}-${++inboxSeq}-${i}`, category: f.category, key: f.key, text: f.text, source, at: now }));
+  return enqueueStoreWrite(area, MEMORY_INBOX_KEY, async () => {
+    const kept = (await readInbox(area)).filter(old => !fresh.some(f => same(old, f)));
+    await area.set({ [MEMORY_INBOX_KEY]: [...fresh, ...kept].slice(0, INBOX_MAX) });
+    return fresh.length;
+  });
+}
+
+/** @param {string[]} ids */
+async function removeFromInbox(area, ids) {
+  const drop = new Set(ids);
+  return enqueueStoreWrite(area, MEMORY_INBOX_KEY, async () => {
+    await area.set({ [MEMORY_INBOX_KEY]: (await readInbox(area)).filter(f => !drop.has(f.id)) });
+  });
+}
+
+/**
+ * Saves an inbox fact. A stored memory with the same key (or, without a key match, the same text) is replaced (same id; tags, project and pin
+ * kept), so a changed fact updates instead of piling up.
+ * @param {CapsuleStore} store memoryStore(area)
+ * @param {{ category: string, key: string|null, text: string, source?: string }} fact
+ */
+async function approveMemory(store, fact) {
+  const normText = fact.text.trim().toLowerCase();
+  let updated = false;
+  const memory = await store.save({
+    title: fact.text,
+    body: fact.text,
+    category: fact.category,
+    key: fact.key,
+    source: fact.source,
+    match: (m) => {
+      const hit = (fact.key && m.key === fact.key) || m.body.trim().toLowerCase() === normText;
+      if (hit) updated = true;
+      return hit;
+    }
+  });
+  return { memory, updated };
+}
+
+/** What Inject (and Insert / Copy on a memory) puts in the chat box. */
+function formatMemoriesForInsert(memories) {
+  return `About me (saved memory). Use it as background; do not repeat it back.\n${(memories || []).map(m => `- ${String(m.body).replace(/\s*\n\s*/g, ' ')}`).join('\n')}`;
+}
+
+
   // --- src/core/panel-channel.js ---
   /**
  * Context Monitor - Panel channel
@@ -1188,12 +1931,14 @@ function servePanel({ runtime, page, getState, actions }) {
   let pending = null;
   let timer = null;
   const watchers = new Map(); // call id -> stop (the current port's only)
+  const stoppedEarly = new Set();
   // Everything below talks to one port at a time: the newest. Replies for an older port are dropped.
   const drop = (p) => {
     if (port !== p) return;
     port = null; pending = null; clearTimeout(timer); timer = null;
     for (const stop of watchers.values()) stop();
     watchers.clear();
+    stoppedEarly.clear();
   };
   const send = (p, m) => { if (port !== p) return; try { p.postMessage(m); } catch (_) { drop(p); } };
   const flush = () => {
@@ -1209,13 +1954,19 @@ function servePanel({ runtime, page, getState, actions }) {
     port = p;
     p.onDisconnect.addListener(() => drop(p));
     p.onMessage.addListener(async (m) => {
-      if (m?.type === 'STOP_WATCH') { watchers.get(m.id)?.(); watchers.delete(m.id); return; }
+      if (m?.type === 'STOP_WATCH') {
+        const stop = watchers.get(m.id);
+        if (stop) { stop(); watchers.delete(m.id); }
+        else stoppedEarly.add(m.id);
+        return;
+      }
       if (m?.type !== 'CALL') return;
       try {
         let value;
         if (m.name === 'watchCapsule') {
-          const stop = await page.watchCapsule((capsule) => send(p, { type: 'CAPSULE', id: m.id, capsule }));
-          if (port === p) watchers.set(m.id, stop); else stop(); // the panel left while it started
+          const stop = await page.watchCapsule((capsule) => send(p, { type: 'CAPSULE', id: m.id, capsule }), ...(m.args || []));
+          if (port === p && !stoppedEarly.delete(m.id)) watchers.set(m.id, stop);
+          else stop(); // the panel left or stopped the watch while it started
         } else if (PAGE_CALLS.includes(m.name)) value = await page[m.name](...(m.args || []));
         else if (ACTION_CALLS.includes(m.name)) value = await actions[m.name](...(m.args || []));
         else throw new Error(`Unknown call: ${m.name}`);
@@ -1255,10 +2006,10 @@ function connectPanel({ tabs, tabId, onState, onDisconnect = () => {} }) {
   const page = {
     get provider() { return provider; },
     ...Object.fromEntries(PAGE_CALLS.map(n => [n, (...args) => call(n, args)])),
-    async watchCapsule(onFound) {
+    async watchCapsule(onFound, opts) {
       const id = seq + 1; // call() takes this id
       capsuleCbs.set(id, onFound);
-      try { await call('watchCapsule'); } catch (e) { capsuleCbs.delete(id); throw e; }
+      try { await call('watchCapsule', opts ? [opts] : []); } catch (e) { capsuleCbs.delete(id); throw e; }
       return () => { capsuleCbs.delete(id); try { port.postMessage({ type: 'STOP_WATCH', id }); } catch (_) {} };
     }
   };
@@ -1742,232 +2493,6 @@ function usageState(percent) {
   return 'red';
 }
 
-/**
- * Formats a reset timestamp in plain clock format ("resets 2:30 PM" or "resets Wed 9:30 AM").
- * Returns null if missing or invalid.
- * @param {string|number|null|undefined} resetsAt
- * @param {number} [now=Date.now()]
- * @returns {string|null}
- */
-function formatClockReset(resetsAt, now = Date.now()) {
-  if (!resetsAt) return null;
-  const ts = typeof resetsAt === 'number' ? resetsAt : Date.parse(resetsAt);
-  if (!Number.isFinite(ts)) return null;
-  const d = new Date(ts);
-  const nowDate = new Date(now);
-  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-  if (d.toDateString() === nowDate.toDateString()) {
-    return `resets ${timeStr}`;
-  }
-  const dayStr = d.toLocaleDateString([], { weekday: 'short' });
-  return `resets ${dayStr} ${timeStr}`;
-}
-
-
-  // --- src/ui/shared/dom.js ---
-  /**
- * Context Monitor - shared DOM helpers and components (h, icons, Section, RowList, HiddenStack, formatters).
- * Moved out of overlay-ui.js so the widgets and the side panel build the same DOM. No dependencies.
- */
-
-const ICONS = {
-  chevron: 'M4 6l4 4 4-4',
-  refresh: 'M13 8a5 5 0 1 1-1.5-3.55M13 2.5v3h-3',
-  copy: 'M5.5 5.5V3.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-2M2.5 6.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1z',
-  gear: 'M6.5 1.5h3l.4 1.5a5 5 0 0 1 1.2.7l1.5-.5 2.1 2.1-.5 1.5c.3.4.5.8.7 1.2l1.5.4v3l-1.5.4a5 5 0 0 1-.7 1.2l.5 1.5-2.1 2.1-1.5-.5a5 5 0 0 1-1.2.7l-.4 1.5h-3l-.4-1.5a5 5 0 0 1-1.2-.7l-1.5.5-2.1-2.1.5-1.5a5 5 0 0 1-.7-1.2l-1.5-.4v-3l1.5-.4a5 5 0 0 1 .7-1.2l-.5-1.5 2.1-2.1 1.5.5a5 5 0 0 1 1.2-.7l.4-1.5zM8 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z',
-  export: 'M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2M8 2v7.5M5 6.5l3 3 3-3'
-};
-
-const fmtK = (n) => {
-  if (n === null || n === undefined) return '—';
-  if (n < 1000) return String(n);
-  if (n < 1e6) return `${(Math.round(n / 100) / 10).toString().replace(/\.0$/, '')}K`;
-  return `${(Math.round(n / 1e4) / 100).toString()}M`;
-};
-const fmtInt = (n) => (n === null || n === undefined ? '—' : Math.round(n).toLocaleString());
-const tone = (p) => (p === null || p === undefined ? '' : p > 85 ? 'bad' : p >= 60 ? 'warn' : '');
-const levelName = (lvl) => (lvl ? lvl.charAt(0) + lvl.slice(1).toLowerCase() : 'Low');
-const reducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-
-function h(tag, cls, parent, text) {
-  const n = document.createElement(tag);
-  if (cls) n.className = cls;
-  if (text !== undefined) n.textContent = text;
-  if (parent) parent.appendChild(n);
-  return n;
-}
-/** Writes only when the value changed: identical updates cause no DOM mutation. */
-const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
-const setClass = (node, cls) => { if (node.className !== cls) node.className = cls; };
-const setAttr = (node, name, value) => { if (node.getAttribute(name) !== value) node.setAttribute(name, value); };
-const show = (node, visible) => { node.classList.toggle('hide', !visible); };
-
-/** Stroked 16x16 icon. */
-function icon(parent, d) {
-  const NS = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('width', '14');
-  svg.setAttribute('height', '14');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS(NS, 'path');
-  path.setAttribute('d', d);
-  path.setAttribute('fill', 'none');
-  path.setAttribute('stroke', 'currentColor');
-  path.setAttribute('stroke-width', '1.6');
-  path.setAttribute('stroke-linecap', 'round');
-  path.setAttribute('stroke-linejoin', 'round');
-  svg.appendChild(path);
-  parent.appendChild(svg);
-  return { svg, path };
-}
-
-function iconButton(parent, d, label) {
-  const b = h('button', 'ib', parent);
-  b.type = 'button';
-  b.setAttribute('aria-label', label);
-  b.dataset.tip = label;
-  return { b, ...icon(b, d) };
-}
-
-/** The single "≈" badge (estimated / unverified / unknown), explained in a tooltip. */
-function approx(parent, tip, mark = '≈') {
-  const s = h('span', 'approx', parent, mark);
-  s.dataset.tip = tip;
-  s.setAttribute('aria-label', tip);
-  s.tabIndex = 0;
-  return s;
-}
-const TAG_TIPS = {
-  EXACT: 'Exact: counted from the full conversation',
-  OBSERVED: 'Observed: read directly from the page',
-  ESTIMATED: 'Estimated: not reported by the site',
-  UNKNOWN: 'Not measurable from the page',
-  UNVERIFIED: 'Window from our limits table, not confirmed for this plan'
-};
-
-/** "28% · resets in 3h 57m" / "5 left · resets in 30d" / "limit reached", or a note before the site reports it. */
-const limitText = (l) => {
-  if (l.note && (l.percent === null || l.percent === undefined)) return l.note;
-  const reset = l.resetIn ? ` · resets in ${l.resetIn}` : '';
-  if (l.key === 'limit') return `limit reached${reset}`;
-  if (l.remaining !== undefined && l.remaining !== null) return `${l.blocked ? 'used up' : `${l.remaining} left`}${reset}`;
-  if (l.percent === null || l.percent === undefined) return l.note || 'updates after your next message';
-  const est = l.estimated ? '≈ ' : '';
-  return `${est}${l.percent}%${reset}`;
-};
-/** Headline limit: the session, else anything used up, else the allowance closest to running out. */
-const headlineLimit = (limits = []) => limits.find(l => l.key === 'session') || limits.find(l => l.blocked) ||
-  limits.filter(l => typeof l.remaining === 'number').sort((a, b) => a.remaining - b.remaining)[0] || null;
-
-/** Collapsible section; closed by default, open state survives updates (DOM is built once). */
-function Section(parent, title) {
-  const el = h('section', 'sec', parent);
-  const head = h('button', 'sec-h', el);
-  head.type = 'button';
-  h('span', null, head, title);
-  icon(head, ICONS.chevron);
-  head.setAttribute('aria-expanded', 'false');
-  const body = h('div', 'sec-b', el);
-  body.hidden = true;
-  head.addEventListener('click', () => {
-    const open = head.getAttribute('aria-expanded') !== 'true';
-    head.setAttribute('aria-expanded', String(open));
-    body.hidden = !open;
-  });
-  return { el, body };
-}
-
-/** Label/value rows; rebuilt only when the rows change. */
-function RowList(parent) {
-  const el = h('div', null, parent);
-  let signature = null;
-  return {
-    update(rows) {
-      const next = JSON.stringify(rows);
-      if (next === signature) return;
-      signature = next;
-      el.textContent = '';
-      for (const r of rows) {
-        const row = h('div', 'row', el);
-        h('span', 'k', row, r.label);
-        const v = h('span', 'v', row, r.value);
-        if (r.tip) approx(v, r.tip, r.mark);
-      }
-    }
-  };
-}
-
-/**
- * Hidden context as one stacked bar (counted items, exact tokens on hover) plus a legend. Each legend
- * entry opens that item's text. Items not counted are listed but left out of the bar.
- */
-function HiddenStack(parent) {
-  const bar = h('div', 'stack', parent);
-  bar.setAttribute('role', 'img');
-  const legend = h('div', null, parent);
-  let signature = null;
-  return {
-    update(items) {
-      const next = JSON.stringify(items);
-      if (next === signature) return;
-      signature = next;
-      const open = new Set([...legend.querySelectorAll('.leg[aria-expanded="true"]')].map(b => b.dataset.key));
-      bar.textContent = '';
-      legend.textContent = '';
-      const counted = items.filter(i => i.note !== 'not counted' && i.tokens > 0);
-      const total = counted.reduce((n, i) => n + i.tokens, 0);
-      bar.setAttribute('aria-label', `Hidden context: ${total.toLocaleString()} tokens in ${counted.length} parts`);
-      items.forEach((it, idx) => {
-        const color = `var(--s${(idx % 8) + 1})`;
-        const est = it.note === 'estimate';
-        const off = it.note === 'not counted';
-        if (!off && it.tokens > 0) {
-          const seg = h('i', null, bar);
-          seg.style.flex = `${it.tokens} 0 0`;
-          seg.style.background = color;
-          seg.dataset.tip = `${it.label}: ${est ? '≈' : ''}${it.tokens.toLocaleString()} tokens`;
-        }
-        const key = `${idx}:${it.label}`;
-        const row = h('button', 'leg', legend);
-        row.type = 'button';
-        row.dataset.key = key;
-        const sw = h('span', `sw${off ? ' off' : ''}`, row);
-        sw.style.background = color;
-        h('span', 'l', row, it.label);
-        h('span', 't', row, `${est ? '≈' : ''}${it.tokens.toLocaleString()}${off ? ' · not counted' : ''}`);
-        const pre = h('pre', null, legend, it.text || '(no text)');
-        const isOpen = open.has(key);
-        row.setAttribute('aria-expanded', String(isOpen));
-        pre.hidden = !isOpen;
-        row.addEventListener('click', () => {
-          const o = row.getAttribute('aria-expanded') !== 'true';
-          row.setAttribute('aria-expanded', String(o));
-          pre.hidden = !o;
-        });
-      });
-    }
-  };
-}
-
-function textButton(parent, label, onClick, cls = 'btn') {
-  const b = h('button', cls, parent, label);
-  b.type = 'button';
-  if (onClick) b.addEventListener('click', onClick);
-  return b;
-}
-
-/** Saves text as a file named `<base>-YYYY-MM-DD.<ext>` (a plain download: no permission needed). */
-function download(parent, base, ext, text, type = 'text/plain') {
-  const url = URL.createObjectURL(new Blob([text], { type }));
-  const a = h('a', null, parent);
-  a.href = url;
-  a.download = `${base}-${new Date().toISOString().slice(0, 10)}.${ext}`;
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 
   // --- src/ui/shared/tokens.js ---
   /**
@@ -2227,6 +2752,7 @@ const STYLES = `
     background: var(--bg); border-bottom: 1px solid var(--border);
     display: flex; align-items: center;
   }
+  .panelpage > .tabs.sub { padding: 4px var(--sp-pad) 0; }
   .panelpage > .tabs .tab {
     padding: 6px 10px 8px; border-radius: 6px 6px 0 0;
     font-size: var(--sp-fs-body); font-weight: 600; color: var(--muted);
@@ -2251,8 +2777,8 @@ const STYLES = `
 
   /* Glance Strip & Detail Drawer */
   .glance-container {
-    display: flex; flex-direction: column; width: 100%; max-width: 768px;
-    margin: 0 auto; box-sizing: border-box; position: sticky; bottom: 0; z-index: 25;
+    display: flex; flex-direction: column; width: 100%; max-width: 100%;
+    margin: 0; box-sizing: border-box; position: relative; z-index: 25;
   }
 
   .detail-drawer {
@@ -2316,13 +2842,14 @@ const STYLES = `
   .strip-claude .ctx-msgs { font-size: 10.5px; color: var(--text); font-weight: 500; }
   .strip-claude .ctx-pct { font-size: 11px; font-weight: 600; color: var(--text); }
 
-  /* Strip Box (Usage Panel) - Matches main chat page background cleanly with no gap */
+  /* Strip Box (Usage Panel) - Visually transparent, flush with composer, no borders or shadows */
   .strip-box {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between;
-    width: 100%; min-height: 30px; padding: 4px 12px;
-    background: var(--acm-composer-bg, transparent);
+    width: 100%; min-height: 24px; padding: 2px 8px;
+    background: transparent;
     border: none;
-    border-radius: 10px;
+    border-radius: 0;
+    box-shadow: none;
     user-select: none; box-sizing: border-box; color: var(--acm-composer-text, var(--text));
     gap: 10px; position: relative; z-index: 30;
   }
@@ -3351,6 +3878,7 @@ function getActionBarState(pct, hasLimit) {
 
 
 
+
 /**
  * Capsules tab. Create fills the chat box with the Capsule prompt (the user sends it); while waiting,
  * page.watchCapsule watches for the reply's END marker and opens it in the editor; Save stores it.
@@ -3358,16 +3886,20 @@ function getActionBarState(pct, hasLimit) {
  * With `kind: 'skill'` the same panel is the Skills tab: reusable instructions written by the user
  * (＋ New Skill, starter Skills on first open), no AI capture, no Update.
  * @param {HTMLElement} parent
- * @param {{ kind?: 'capsule'|'skill', page: Object, storage: Object|null, toast: (text: string) => void, reveal: () => void }} ctx
- *   `page`: the Page interface (content/page-actions.js); every call is async
+ * @param {{ kind?: 'capsule'|'skill'|'memory', page: Object, storage: Object|null, toast: (text: string) => void, reveal: () => void }} ctx
+ *   `page`: the Page interface (src/core/page-actions.js); every call is async
  */
 function CapsulePanel(parent, ctx) {
   const isSkill = ctx.kind === 'skill';
+  const isMemory = ctx.kind === 'memory';
   const provider = ctx.page.provider; // Fixed texts only: the side panel's page follows the active tab, so live uses read ctx.page.provider
-  const noun = isSkill ? 'Skill' : 'Capsule';
-  const fmt = isSkill ? formatSkillForInsert : formatForInsert; // Text that Insert / Copy / the cost use
+  const noun = isSkill ? 'Skill' : isMemory ? 'Memory' : 'Capsule';
+  const plural = isMemory ? 'Memories' : `${noun}s`;
+  // Text that Insert / Copy / the cost use, for one item and for several ticked ones
+  const fmt = isSkill ? formatSkillForInsert : isMemory ? (m) => formatMemoriesForInsert([m]) : formatForInsert;
+  const fmtMany = (list) => (isMemory ? formatMemoriesForInsert(list) : formatManyForInsert(list, ctx.kind));
   const view = h('div', 'body caps hide', parent);
-  const store = ctx.storage ? new CapsuleStore(ctx.storage, isSkill ? { key: SKILLS_KEY, noun } : {}) : null;
+  const store = !ctx.storage ? null : isMemory ? memoryStore(ctx.storage) : new CapsuleStore(ctx.storage, isSkill ? { key: SKILLS_KEY, noun } : {});
 
   // The site's limit is reached: the AI here cannot write the Capsule
   const limitCard = h('div', 'card warn hide', view);
@@ -3395,14 +3927,31 @@ function CapsulePanel(parent, ctx) {
   handoffBtn.dataset.tip = 'Copy this chat with the Capsule prompt; paste it into another AI that still has messages left';
   const hint = h('div', 'fine', view, 'Select part of the chat first to capture only that part.');
 
-  // Skills tab: written by the user
-  const newBtn = textButton(view, '＋ New Skill', () => openDraft({ source: 'You' }), 'btn primary');
+  // Skills / Memory tab: written by the user
+  const newBtn = textButton(view, isMemory ? '＋ New memory' : '＋ New Skill', () => openDraft({ source: 'You' }), 'btn primary');
   const skillHint = h('div', 'fine', view, 'Insert adds to what is already in the chat box: insert a Capsule, then a Skill, and send them together.');
+  // Memory: learn facts from this chat (the AI lists them, the user approves each one)
+  const learnBtn = textButton(view, '🧠 Learn from this chat');
+  learnBtn.dataset.tip = 'This AI lists facts about you worth remembering; you approve each one';
+  const memoryHint = h('div', 'fine', view, 'Memory is shared by ChatGPT, Claude and Gemini. Select part of the chat first to learn only from that part.');
+  const inboxCard = h('div', 'card hide', view);
+  inboxCard.setAttribute('role', 'status');
+  const inboxHead = h('div', 't', inboxCard);
+  const inboxList = h('div', null, inboxCard);
+  const inboxBtns = h('div', 'btns', inboxCard);
+  const injectRow = h('div', 'card hide', view);
+  const injectBtn = textButton(injectRow, '💉 Inject memory', null, 'btn primary');
+  injectBtn.dataset.tip = 'Put the memories shown below (search and project apply) in the chat box';
+  const injectCost = h('div', 'm', injectRow);
+  let inbox = []; // Learned facts waiting for ✅ / ❌
+  let injectSeq = 0; // Latest cost count wins
+  let refreshSeq = 0;
+  let pickSeq = 0;
 
   const wait = h('div', 'card wait hide', view);
   wait.setAttribute('role', 'status');
-  h('div', 't', wait, 'Waiting for the Capsule…');
-  h('div', 'm', wait, `Press Enter in the chat to send the prompt. The Capsule opens here when ${provider} has written it.`);
+  h('div', 't', wait, isMemory ? 'Waiting for the facts…' : 'Waiting for the Capsule…');
+  h('div', 'm', wait, `Press Enter in the chat to send the prompt. ${isMemory ? 'New facts appear here for review' : 'The Capsule opens here'} when ${provider} has written ${isMemory ? 'them' : 'it'}.`);
   const waitBtns = h('div', 'btns', wait);
 
   const draft = h('div', 'card hide', view);
@@ -3410,6 +3959,9 @@ function CapsulePanel(parent, ctx) {
   titleIn.placeholder = isSkill ? 'Skill name, e.g. Code reviewer' : 'Title';
   titleIn.maxLength = 80;
   titleIn.setAttribute('aria-label', `${noun} title`);
+  const categorySel = h('select', 'field', draft);
+  categorySel.setAttribute('aria-label', 'Memory category');
+  for (const c of MEMORY_CATEGORIES) h('option', null, categorySel, c).value = c;
   const metaRow = h('div', 'two', draft);
   const projectIn = h('input', 'field', metaRow);
   projectIn.placeholder = '📁 Project';
@@ -3425,14 +3977,18 @@ function CapsulePanel(parent, ctx) {
   bodyIn.spellcheck = false;
   bodyIn.setAttribute('aria-label', `${noun} text`);
   if (isSkill) bodyIn.placeholder = 'How the AI should answer, e.g. "Review my code like a senior developer. Bugs first, be short."';
+  if (isMemory) {
+    bodyIn.placeholder = 'One fact about you, e.g. "Prefers short answers"';
+    bodyIn.maxLength = MEMORY_MAX;
+  }
   const draftBtns = h('div', 'btns', draft);
 
   // Library: search (every word must match; #tag = tags only) and a project filter
   const searchRow = h('div', 'two hide', view);
   const searchIn = h('input', 'field', searchRow);
   searchIn.type = 'search';
-  searchIn.placeholder = `🔍 Search ${noun}s… (#tag)`;
-  searchIn.setAttribute('aria-label', `Search ${noun}s`);
+  searchIn.placeholder = `🔍 Search ${plural}… (#tag)`;
+  searchIn.setAttribute('aria-label', `Search ${plural}`);
   const projectSel = h('select', 'field', searchRow);
   projectSel.setAttribute('aria-label', 'Show one project');
 
@@ -3442,16 +3998,17 @@ function CapsulePanel(parent, ctx) {
   const noMatch = h('div', 'fine hide', view, 'No matches. Try fewer words, or "All projects".');
   const empty = h('div', 'fine', view, isSkill
     ? 'No Skills yet. A Skill is an instruction you reuse, like "Explain simply". Add one, then insert it into any AI.'
+    : isMemory ? 'No memories yet. Add one, or 🧠 Learn from a chat; then inject them into any AI.'
     : 'No Capsules yet. Create one here, then insert it into ChatGPT, Claude or Gemini.');
   const io = h('div', 'btns', view);
   const exportBtn = textButton(io, '📤 Export');
-  exportBtn.dataset.tip = `Download all ${noun}s as a JSON file (backup, or move to another PC)`;
+  exportBtn.dataset.tip = `Download all ${plural} as a JSON file (backup, or move to another PC)`;
   const importBtn = textButton(io, '📥 Import');
-  importBtn.dataset.tip = `Add ${noun}s from an exported file; newer copies replace older ones`;
+  importBtn.dataset.tip = `Add ${plural} from an exported file; newer copies replace older ones`;
   const fileIn = h('input', 'hide', view);
   fileIn.type = 'file';
   fileIn.accept = '.json,application/json';
-  fileIn.setAttribute('aria-label', `${noun}s file to import`);
+  fileIn.setAttribute('aria-label', `${plural} file to import`);
 
   // Ticked items: one insert for all of them, with what it costs here
   const pick = h('div', 'card pick hide', view);
@@ -3480,15 +4037,20 @@ function CapsulePanel(parent, ctx) {
   const mode = (m) => {
     current = m;
     const idle = m === 'idle';
-    const capture = idle && !isSkill; // AI capture exists only for Capsules
+    const capture = idle && !isSkill && !isMemory; // AI capture exists only for Capsules
     show(limitCard, capture && Boolean(limit));
     show(composerWarnCard, idle && composerMissing);
     show(handoffCard, capture && Boolean(handoff));
     show(create, capture);
     show(alt, capture);
     show(hint, capture);
-    show(newBtn, idle && isSkill);
+    show(newBtn, idle && (isSkill || isMemory));
     show(skillHint, idle && isSkill);
+    show(learnBtn, idle && isMemory);
+    show(memoryHint, idle && isMemory);
+    show(inboxCard, idle && isMemory && inbox.length > 0);
+    show(titleIn, !isMemory);
+    show(categorySel, isMemory);
     show(wait, m === 'waiting');
     show(draft, m === 'draft');
   };
@@ -3504,7 +4066,7 @@ function CapsulePanel(parent, ctx) {
     pendingSelection = null;
     return (await pending) || ctx.page.takeSelection();
   };
-  for (const b of [create, quickBtn, handoffBtn]) b.addEventListener('pointerdown', () => { pendingSelection = ctx.page.takeSelection().catch(() => ''); });
+  for (const b of [create, quickBtn, handoffBtn, learnBtn]) b.addEventListener('pointerdown', () => { pendingSelection = ctx.page.takeSelection().catch(() => ''); });
 
   /** @returns {boolean} whether a wait was running */
   function stopWaiting() {
@@ -3524,6 +4086,7 @@ function CapsulePanel(parent, ctx) {
     editing = { id: capsule.id || null, source: capsule.source || ctx.page.provider, fromHandoff };
     titleIn.value = capsule.title || '';
     bodyIn.value = capsule.body || '';
+    categorySel.value = (capsule.id && items.find(c => c.id === capsule.id)?.category) || capsule.category || 'other';
     // An Update's new text has no tags or project: the saved item's win. A new one starts in the
     // project being shown.
     const stored = capsule.id ? items.find(c => c.id === capsule.id) : null;
@@ -3533,7 +4096,7 @@ function CapsulePanel(parent, ctx) {
     for (const p of projectsOf(items)) h('option', null, projectList).value = p;
     mode('draft');
     bodyIn.scrollTop = 0;
-    titleIn.focus({ preventScroll: true });
+    (isMemory ? bodyIn : titleIn).focus({ preventScroll: true });
   }
 
   /**
@@ -3549,10 +4112,11 @@ function CapsulePanel(parent, ctx) {
     try {
       stop = await ctx.page.watchCapsule((capsule) => {
         if (watcher !== w) return;
+        if (isMemory) { learned(capsule); return; }
         draftFrom(capsule, from);
         ctx.reveal();
         ctx.toast('Capsule ready: review and save');
-      });
+      }, isMemory ? { markers: MEMORY_MARKERS } : undefined);
     } catch (e) {
       if (watcher === w) { watcher = null; mode('idle'); }
       throw e;
@@ -3566,6 +4130,70 @@ function CapsulePanel(parent, ctx) {
     await startWaiting(from);
     ctx.toast('Prompt ready: press Enter to send');
   }
+
+  learnBtn.addEventListener('click', onPage(async () => {
+    const selection = await takeSelection();
+    if (!(await ctx.page.hasConversation())) return ctx.toast('Open a conversation first');
+    if (limit) return ctx.toast(`${ctx.page.provider}'s limit is reached: learn later, or add a memory by hand`);
+    await promptAndWait(buildMemoryPrompt(selection, items.map(m => m.key).filter(Boolean)));
+  }));
+
+  /** A Learn reply arrived: its facts go to the inbox for review. */
+  async function learned(capsule) {
+    stopWaiting();
+    const facts = parseMemories(capsule.body);
+    if (!facts.length) return ctx.toast('Nothing new to remember in this chat');
+    try { await addToInbox(ctx.storage, facts, ctx.page.provider); } catch (_) { return ctx.toast('Save failed'); }
+    ctx.reveal();
+    ctx.toast(`${facts.length} new ${facts.length === 1 ? 'memory' : 'memories'} to review`);
+    refresh();
+  }
+
+  function renderInbox() {
+    if (!isMemory) return;
+    setText(inboxHead, `📥 ${inbox.length} new ${inbox.length === 1 ? 'memory' : 'memories'} to review`);
+    inboxList.textContent = '';
+    for (const f of inbox) {
+      const row = h('div', 'card', inboxList);
+      h('div', 't', row, f.text);
+      const replaces = f.key && items.some(m => m.key === f.key);
+      h('div', 'm', row, `${f.category} · from ${f.source}${replaces ? ' · updates a saved memory' : ''}`);
+      const b = h('div', 'btns', row);
+      textButton(b, '✅ Save', () => approve([f]));
+      textButton(b, '❌ Ignore', () => ignore([f]));
+    }
+    mode(current);
+  }
+
+  let busy = false; // Double clicks on Save / Ignore must not run the same facts twice
+  async function approve(facts) {
+    if (busy) return;
+    busy = true;
+    try {
+      let saved = 0;
+      let updated = 0;
+      const done = [];
+      for (const f of facts) {
+        try {
+          const r = await approveMemory(store, f);
+          done.push(f.id);
+          if (r.updated) updated++; else saved++;
+        } catch (e) { ctx.toast(e?.message || 'Save failed'); }
+      }
+      try { await removeFromInbox(ctx.storage, done); } catch (_) {}
+      if (done.length) ctx.toast(updated ? `Saved ${saved}, updated ${updated}` : `Saved ${saved}`);
+      refresh();
+    } finally { busy = false; }
+  }
+
+  async function ignore(facts) {
+    if (busy) return;
+    busy = true;
+    try { await removeFromInbox(ctx.storage, facts.map(f => f.id)); } catch (_) { return ctx.toast('Ignore failed'); } finally { busy = false; }
+    refresh();
+  }
+  textButton(inboxBtns, 'Save all', () => approve(inbox));
+  textButton(inboxBtns, 'Ignore all', () => ignore(inbox));
 
   const copy = (capsule, done) => navigator.clipboard.writeText(fmt(capsule)).then(() => ctx.toast(done), () => ctx.toast('Copy failed'));
 
@@ -3605,9 +4233,10 @@ function CapsulePanel(parent, ctx) {
 
   textButton(waitBtns, 'Use last reply', onPage(async () => {
     const w = watcher;
-    const capsule = parseCapsule(await ctx.page.latestReply(), { loose: true });
-    if (watcher !== w) return; // Cancelled, or the Capsule arrived, meanwhile
+    const capsule = parseCapsule(await ctx.page.latestReply(), { loose: true, ...(isMemory ? { markers: MEMORY_MARKERS } : {}) });
+    if (watcher !== w) return; // Cancelled, or the reply arrived, meanwhile
     if (!capsule) return ctx.toast('No reply yet');
+    if (isMemory) return learned(capsule);
     draftFrom(capsule, w?.from);
   }));
   textButton(waitBtns, 'Cancel', stopWaiting);
@@ -3615,10 +4244,11 @@ function CapsulePanel(parent, ctx) {
   textButton(draftBtns, 'Save', async () => {
     if (!store) return ctx.toast('Storage unavailable');
     try {
-      await store.save({ id: editing?.id, source: editing?.source, title: titleIn.value, body: bodyIn.value, tags: tagsIn.value, project: projectIn.value });
+      await store.save({ id: editing?.id, source: editing?.source, title: isMemory ? bodyIn.value : titleIn.value, body: bodyIn.value, tags: tagsIn.value, project: projectIn.value, ...(isMemory ? { category: categorySel.value } : {}) });
       if (editing?.fromHandoff) await clearHandoff(ctx.storage);
     } catch (e) {
-      return ctx.toast(e?.message === `${noun} is empty` ? e.message : 'Save failed');
+      const shown = [`${noun} is empty`, 'Looks like a secret: not saved', `Memory is too long (${MEMORY_MAX} characters max)`];
+      return ctx.toast(shown.includes(e?.message) ? e.message : 'Save failed');
     }
     editing = null;
     mode('idle');
@@ -3653,7 +4283,7 @@ function CapsulePanel(parent, ctx) {
       card.classList.toggle('on', box.checked);
       updatePick();
     });
-    h('div', 't', th, capsule.title);
+    h('div', 't', th, isMemory ? capsule.body : capsule.title);
     const pinLabel = capsule.pinned ? 'Unpin' : 'Pin to the top';
     const pin = textButton(th, '📌', async () => {
       try { await store.setPinned(capsule.id, !capsule.pinned); } catch (_) { return ctx.toast('Pin failed'); }
@@ -3663,7 +4293,7 @@ function CapsulePanel(parent, ctx) {
     pin.setAttribute('aria-label', pinLabel);
     pin.dataset.tip = pinLabel;
     const date = new Date(capsule.updatedAt || capsule.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    h('div', 'm', card, `${capsule.source} · ${date}${capsule.project ? ` · 📁 ${capsule.project}` : ''}`);
+    h('div', 'm', card, `${isMemory ? `${capsule.category || 'other'} · ` : ''}${capsule.source} · ${date}${capsule.project ? ` · 📁 ${capsule.project}` : ''}`);
     if (capsule.tags?.length) {
       const tagRow = h('div', 'tags', card);
       for (const t of capsule.tags) {
@@ -3682,13 +4312,13 @@ function CapsulePanel(parent, ctx) {
     });
     const btns = h('div', 'btns', card);
     const insertBtn = textButton(btns, 'Insert', onPage(async () => {
-      if (await ctx.page.fill(fmt(capsule))) ctx.toast(isSkill ? 'Skill added: write your question and send' : 'Inserted: add your question and send');
+      if (await ctx.page.fill(fmt(capsule))) ctx.toast(isSkill ? 'Skill added: write your question and send' : isMemory ? 'Memory added: write your question and send' : 'Inserted: add your question and send');
       else copy(capsule, 'Chat box not found: copied instead');
     }));
     if (composerMissing) insertBtn.dataset.tip = 'Chat box not detected; clicking Insert will fall back to Copy';
     textButton(btns, 'Copy', () => copy(capsule, 'Copied'));
     // Update: this AI rewrites the Capsule with this chat's new progress; saving replaces it
-    if (!isSkill) {
+    if (!isSkill && !isMemory) {
       const upd = textButton(btns, 'Update', onPage(async () => {
         if (limit) return ctx.toast(`${ctx.page.provider}'s limit is reached: update it later, or edit by hand`);
         if (!(await ctx.page.hasConversation())) return ctx.toast('Open the chat with the new progress first');
@@ -3739,18 +4369,30 @@ function CapsulePanel(parent, ctx) {
 
   async function refresh() {
     if (!store) return;
+    const seq = ++refreshSeq;
     if (isSkill && !seeded) {
       seeded = true;
       try { await store.seed(STARTER_SKILLS); } catch (_) {}
     }
-    try {
-      handoff = isSkill ? null : await readHandoff(ctx.storage);
-    } catch (_) { handoff = null; }
+    let nextHandoff = null;
+    if (!isSkill && !isMemory) {
+      try { nextHandoff = await readHandoff(ctx.storage); } catch (_) { nextHandoff = null; }
+    }
+    let nextInbox = [];
+    if (isMemory) {
+      try { nextInbox = await readInbox(ctx.storage); } catch (_) { nextInbox = []; }
+    }
+    let nextItems;
+    try { nextItems = await store.list(); } catch (_) { return; }
+    if (seq !== refreshSeq) return;
+    handoff = nextHandoff;
     const mins = handoff ? Math.round((Date.now() - handoff.at) / 60000) : 0;
     if (handoff) setText(handoffText, `📨 Hand-off from ${handoff.source} · ${mins < 1 ? 'just now' : mins < 60 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`}`);
+    inbox = nextInbox;
+    items = nextItems;
     mode(current);
-    try { items = await store.list(); } catch (_) { return; }
     renderList();
+    renderInbox();
   }
 
   function renderList() {
@@ -3775,11 +4417,28 @@ function CapsulePanel(parent, ctx) {
     show(noMatch, items.length > 0 && shown.length === 0);
     show(exportBtn, items.length > 0);
     for (const c of shown) renderItem(c);
+    if (isMemory) {
+      show(injectRow, shown.length > 0);
+      const seq = ++injectSeq;
+      countOne(() => formatMemoriesForInsert(shown)).then((tokens) => {
+        if (seq !== injectSeq || tokens === null) return;
+        const cost = formatCost(tokens, view_.contextLimit, view_.remaining);
+        setText(injectCost, `${shown.length} ${shown.length === 1 ? 'memory' : 'memories'} · ${cost.text}${cost.tooBig ? ' · too big for this chat' : ''}`);
+        injectCost.classList.toggle('bad', cost.tooBig);
+      }).catch(() => {});
+    }
     updatePick();
   }
 
   searchIn.addEventListener('input', () => { query = searchIn.value; renderList(); });
   projectSel.addEventListener('change', () => { projectFilter = projectSel.value; renderList(); });
+  injectBtn.addEventListener('click', onPage(async () => {
+    const shown = searchItems(items, query, { project: projectFilter || null });
+    if (!shown.length) return ctx.toast('No memories to inject');
+    const text = formatMemoriesForInsert(shown);
+    if (await ctx.page.fill(text)) ctx.toast(`Injected ${shown.length} ${shown.length === 1 ? 'memory' : 'memories'}: write your question and send`);
+    else navigator.clipboard.writeText(text).then(() => ctx.toast('Chat box not found: copied instead'), () => ctx.toast('Copy failed'));
+  }));
 
   /** Footer for the ticked items: count, cost of inserting them together, room left. */
   async function updatePick() {
@@ -3787,15 +4446,17 @@ function CapsulePanel(parent, ctx) {
     const picked = items.filter(c => selected.has(c.id));
     show(pick, picked.length > 0);
     if (!picked.length) return;
-    setText(pickText, `☑️ ${picked.length} ${noun}${picked.length === 1 ? '' : 's'} picked`);
-    const tokens = await countOne(() => formatManyForInsert(picked, ctx.kind)).catch(() => null);
+    const seq = ++pickSeq;
+    setText(pickText, `☑️ ${picked.length} ${picked.length === 1 ? noun : plural} picked`);
+    const tokens = await countOne(() => fmtMany(picked)).catch(() => null);
+    if (seq !== pickSeq) return;
     const cost = tokens === null ? null : formatCost(tokens, view_.contextLimit, view_.remaining);
     setText(pickCost, !cost ? '' : cost.tooBig ? `${cost.text} · too big for this chat`
       : `${cost.text}${view_.remaining !== null ? ` · ${fmtK(view_.remaining)} left` : ''}`);
     pickCost.classList.toggle('bad', Boolean(cost?.tooBig));
   }
 
-  const pickedText = () => formatManyForInsert(items.filter(c => selected.has(c.id)), ctx.kind);
+  const pickedText = () => fmtMany(items.filter(c => selected.has(c.id)));
   textButton(pickBtns, 'Insert all', onPage(async () => {
     const text = pickedText();
     if (await ctx.page.fill(text)) {
@@ -3809,10 +4470,11 @@ function CapsulePanel(parent, ctx) {
   textButton(pickBtns, 'Copy', () => navigator.clipboard.writeText(pickedText()).then(() => ctx.toast('Copied'), () => ctx.toast('Copy failed')));
   textButton(pickBtns, 'Clear', () => { selected.clear(); renderList(); });
 
-  // Export: one JSON file with every Capsule
+  // Export: one JSON file with every Capsule / Skill / Memory
   exportBtn.addEventListener('click', () => {
+    if (!store) return ctx.toast('Storage unavailable');
     download(view, store.key, 'json', exportCapsules(items, store.key), 'application/json');
-    ctx.toast(`Exported ${items.length} ${noun}${items.length === 1 ? '' : 's'}`);
+    ctx.toast(`Exported ${items.length} ${items.length === 1 ? noun : plural}`);
   });
 
   // Import: merge a file from Export (newer copies win; invalid entries skipped)
@@ -3826,7 +4488,7 @@ function CapsulePanel(parent, ctx) {
       ctx.toast(`${r.added} added, ${r.updated} updated, ${r.skipped} skipped`);
       refresh();
     } catch (e) {
-      ctx.toast(e?.message === `Not a ${noun}s file` ? e.message : 'Import failed');
+      ctx.toast(e?.message === `Not a ${plural} file` ? e.message : 'Import failed');
     }
   });
 
@@ -4244,6 +4906,11 @@ function ContextView(parent, { settings = null, storage = null, actions }) {
   /** Update view with latest view state */
   function update(vm) {
     if (vm?.selectorHealth?.status === 'BROKEN') {
+      handoffSeq++;
+      if (countdownTimer !== null) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
       const brokenBand = thresholdBandFor(null);
       applyStatusBand(brokenBand);
       setAttr(ringArc, 'stroke-dashoffset', RING_CIRCUMFERENCE.toFixed(2));
@@ -4263,6 +4930,11 @@ function ContextView(parent, { settings = null, storage = null, actions }) {
       show(actionBar, false);
       show(summarizeBtn, false);
       show(handoffActionBtn, false);
+      show(usageSec, false);
+      show(weeklySec, false);
+      setText(cellModel, 'Unknown');
+      setText(cellPlan, 'Unknown');
+      setText(cellTurns, '—');
       return;
     }
 
@@ -4416,6 +5088,9 @@ function ContextView(parent, { settings = null, storage = null, actions }) {
           setText(entry.el, formatUsageText(entry, now));
         }
       }, 60000);
+    } else if (countdownEntries.length === 0 && countdownTimer !== null) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
     }
 
     setText(cellModel, safeVm.model || 'Unknown');
@@ -4438,7 +5113,7 @@ function ContextView(parent, { settings = null, storage = null, actions }) {
       { label: 'Provider', value: safeVm.provider || '—' },
       { label: 'Model', value: modelStr || '—' },
       { label: 'Plan', value: safeVm.plan || 'Unknown' },
-      { label: 'Turns', value: ready ? String(safeVm.turns) : '—' }
+      { label: 'Turns', value: ready ? String(safeVm.turns ?? 0) : '—' }
     ]);
 
     const evSig = JSON.stringify(safeVm.evidence || []);
@@ -4593,12 +5268,13 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
 
 
 
+
 (async () => {
   const TABS = [ // Adding a feature = one entry here (+ a Settings section)
     { id: 'context', label: 'Context' },
-    { id: 'capsules', label: 'Capsules' },
-    { id: 'skills', label: 'Skills' }
+    { id: 'brain', label: '🧠 Brain' }
   ];
+  const BRAIN_TABS = [{ id: 'memory', label: 'Memory' }, { id: 'capsules', label: 'Capsules' }, { id: 'skills', label: 'Skills' }];
   const MESSAGES = {
     unsupported: 'Open ChatGPT, Claude or Gemini to see this chat\'s context.',
     reload: 'Reload this page to start.',
@@ -4617,6 +5293,7 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
   let channelError = null;
   let settings = await readSettings(storage);
   let active = 'context';
+  let brainTab = 'memory';
   let lastTab = 'context';
   const injectedTabs = new Set();
   let retryTimer = null;
@@ -4660,6 +5337,14 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
     if (t.title) { b.title = t.title; b.setAttribute('aria-label', t.title); }
     return [t.id, b];
   }));
+  const subnav = h('div', 'tabs sub', root);
+  subnav.setAttribute('role', 'tablist');
+  subnav.setAttribute('aria-label', 'Brain');
+  const subBtns = Object.fromEntries(BRAIN_TABS.map(t => {
+    const b = textButton(subnav, t.label, () => select('brain', t.id), 'tab');
+    b.setAttribute('role', 'tab');
+    return [t.id, b];
+  }));
   const empty = h('div', 'empty', root);
   const ctxView = ContextView(root, { settings, storage, actions: {
     refresh: async () => {
@@ -4678,6 +5363,7 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
       return null;
     },
     copyDiagnostics: async () => {
+      if (!link) return toast('No active tab connected');
       try {
         await navigator.clipboard.writeText(JSON.stringify((await link.call('diagnostics')) || { note: 'no state yet' }, null, 2));
         toast('Diagnostics copied');
@@ -4697,12 +5383,13 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
       }), format === 'json' ? 'application/json' : 'text/plain');
       toast(`Exported ${msgs.length} messages shown on the page`, 2500);
     },
-    saveAsCapsule: () => { select('capsules'); caps.capture(); },
-    startHandoff: () => { select('capsules'); caps.handoff(); },
+    saveAsCapsule: () => { select('brain', 'capsules'); caps.capture(); },
+    startHandoff: () => { select('brain', 'capsules'); caps.handoff(); },
     scrollToMessage: (target) => (link ? link.call('scrollToMessage', [target]).catch(() => false) : Promise.resolve(false))
   } });
-  const caps = CapsulePanel(root, { kind: 'capsule', storage, page, toast, reveal: () => select('capsules') });
-  const skills = CapsulePanel(root, { kind: 'skill', storage, page, toast, reveal: () => select('skills') });
+  const memory = CapsulePanel(root, { kind: 'memory', storage, page, toast, reveal: () => select('brain', 'memory') });
+  const caps = CapsulePanel(root, { kind: 'capsule', storage, page, toast, reveal: () => select('brain', 'capsules') });
+  const skills = CapsulePanel(root, { kind: 'skill', storage, page, toast, reveal: () => select('brain', 'skills') });
   const settingsView = SettingsView(root, {
     storage,
     onExportDiagnostics: async () => {
@@ -4722,14 +5409,6 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
     }
   });
 
-  const refreshTabVisibility = async () => {
-    try {
-      await storage.get([CAPSULES_KEY, SKILLS_KEY]);
-      show(tabBtns.capsules, true);
-      show(tabBtns.skills, true);
-    } catch (_) {}
-  };
-  refreshTabVisibility();
   render(); // Until the active tab is known
 
   // Tooltips: the native title, from data-tip (set by the shared components)
@@ -4737,9 +5416,10 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
   root.addEventListener('pointerover', tipFor);
   root.addEventListener('focusin', tipFor);
 
-  function select(id) {
+  function select(id, sub) {
     if (id !== 'settings') lastTab = id;
     active = id;
+    if (sub) brainTab = sub;
     render();
   }
 
@@ -4807,10 +5487,13 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
       show(ctxView.foot, false);
     }
 
-    show(caps.view, active === 'capsules');
-    show(skills.view, active === 'skills');
+    show(subnav, active === 'brain');
+    show(memory.view, active === 'brain' && brainTab === 'memory');
+    show(caps.view, active === 'brain' && brainTab === 'capsules');
+    show(skills.view, active === 'brain' && brainTab === 'skills');
     show(settingsView.el, active === 'settings');
     for (const [id, b] of Object.entries(tabBtns)) b.setAttribute('aria-selected', String(id === active));
+    for (const [id, b] of Object.entries(subBtns)) b.setAttribute('aria-selected', String(id === brainTab));
     const isSettings = active === 'settings';
     settingsBtn.b.setAttribute('aria-pressed', String(isSettings));
     settingsBtn.b.classList.toggle('active', isSettings);
@@ -4819,11 +5502,11 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
     root.classList.toggle('light', isLight);
   }
 
-  // A Capsule wait belongs to the tab it started in: end it when that tab's link goes
+  // A Capsule / Memory wait belongs to the tab it started in: end it when that tab's link goes
   function endWaits() {
-    const stopped = caps.stop();
+    const stopped = [caps.stop(), memory.stop()].some(Boolean);
     skills.stop();
-    if (stopped) toast('Capsule wait stopped: the tab changed');
+    if (stopped) toast('Wait stopped: the tab changed');
   }
 
   function setState(s) {
@@ -4832,6 +5515,7 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
       channelError = null;
       ctxView.update(s);
     }
+    memory.setView(s);
     caps.setView(s);
     skills.setView(s);
     render();
@@ -4882,13 +5566,13 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
               setState(null);
               if (retryCount === 0) {
                 autoInjectAndConnect(tab).then((ok) => {
-                  if (tabInfo.id === tab.id) {
+                  if (tabInfo.id === tab.id && tabInfo.url === tab.url) {
                     retryTimer = setTimeout(() => follow(tab, retryCount + 1), ok ? 150 : 400);
                   }
                 });
               } else {
                 retryTimer = setTimeout(() => {
-                  if (tabInfo.id === tab.id) follow(tab, retryCount + 1);
+                  if (tabInfo.id === tab.id && tabInfo.url === tab.url) follow(tab, retryCount + 1);
                 }, 400 * retryCount);
               }
               return;
@@ -4910,7 +5594,10 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
   const win = await chrome.windows.getCurrent();
   const activeTab = async () => (await chrome.tabs.query({ active: true, windowId: win.id }))[0];
   chrome.tabs.onActivated.addListener(({ windowId }) => { if (windowId === win.id) activeTab().then(follow); });
-  chrome.tabs.onUpdated.addListener((_id, info, tab) => { if (tab.active && tab.windowId === win.id && (info.url || info.status)) follow(tab); });
+  chrome.tabs.onUpdated.addListener((id, info, tab) => {
+    if (info.status === 'loading') injectedTabs.delete(id);
+    if (tab.active && tab.windowId === win.id && (info.url || info.status)) follow(tab);
+  });
   chrome.storage.onChanged.addListener((ch, area) => {
     if (area !== 'local') return;
     if (ch[SETTINGS_KEY]) {
@@ -4924,11 +5611,13 @@ function SettingsView(parent, { storage, onExportDiagnostics = null }) {
     }
     if (ch[CAPSULES_KEY] || ch[CAPSULE_HANDOFF_KEY]) caps.refresh();
     if (ch[SKILLS_KEY]) skills.refresh();
+    if (ch[MEMORIES_KEY] || ch[MEMORY_INBOX_KEY]) memory.refresh();
   });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
   window.addEventListener('unload', () => ctxView.destroy());
 
   settingsView.update(settings);
+  memory.refresh();
   caps.refresh();
   skills.refresh();
   follow(await activeTab());

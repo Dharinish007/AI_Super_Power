@@ -15,7 +15,7 @@ import {
   buildWorksheetXml,
   toExcel
 } from '../../src/engine/export/excel-writer.js';
-import { toTables } from '../../src/engine/export/table-extractor.js';
+import { toTables, sanitizeSheetName } from '../../src/engine/export/table-extractor.js';
 import { ClaudeMessageParser } from '../../src/providers/claude/claude-message-parser.js';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -187,6 +187,32 @@ export function runExcelWriterTests() {
 
     assert('100-row stress table exports in < 50ms',
       stressDur < 50 && stressXlsx.length > 2000);
+
+    // Regression: escapeXml strips XML 1.0 illegal control characters
+    assert('escapeXml strips illegal XML control characters',
+      escapeXml('a\x00b\x1Bc\x0Bd') === 'abcd');
+
+    // Regression: Infinity is written as string, not <v>Infinity</v>, and formula headers get s="2"
+    const edgeWs = buildWorksheetXml(['=SUM(A1)', 'Val'], [[Infinity, 'ok']]);
+    assert('buildWorksheetXml avoids <v>Infinity</v> and marks formula header with s="2"',
+      !edgeWs.includes('<v>Infinity</v>') && edgeWs.includes('s="2"'));
+
+    // Regression: duplicate Notes sheet avoided when a table is already named Notes
+    const notesCollision = toExcel(
+      {
+        title: 'Notes collision',
+        exportedAt: 'not-a-date',
+        messages: [{ role: 'assistant', blocks: [{ type: 'unknown', summary: 'Widget' }] }]
+      },
+      [{ sheetName: 'Notes', headers: ['A'], rows: [['1']] }]
+    );
+    const notesText = Buffer.from(notesCollision).toString('utf8');
+    assert('toExcel deduplicates Notes sheet name when a table is named Notes',
+      notesText.includes('name="Notes"') && notesText.includes('name="Notes (2)"'));
+
+    // Regression: sanitizeSheetName strips trailing quote exposed by 31-char truncation
+    assert('sanitizeSheetName strips trailing quote after 31-char truncation',
+      !sanitizeSheetName("123456789012345678901234567890'extra").endsWith("'"));
   }
 
   return { passed, failed };

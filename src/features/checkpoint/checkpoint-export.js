@@ -49,14 +49,17 @@ export function buildCheckpointMarkdown(messages = [], options = {}) {
   const userMessages = (messages || []).filter(m => m && m.role === 'user' && typeof m.text === 'string' && m.text.trim().length > 0);
 
   // Take the last `range` messages (default 20)
-  const sliceStart = Math.max(0, userMessages.length - range);
+  const safeRange = Number.isFinite(range) && range > 0 ? Math.floor(range) : 20;
+  const sliceStart = Math.max(0, userMessages.length - safeRange);
   const selected = userMessages.slice(sliceStart);
 
   const dateStr = new Date(timestamp).toLocaleString();
   const prefix = meta.usageEstimated ? '~' : '';
   const suffix = meta.usageEstimated ? ' est.' : '';
   const pctStr = percentage !== null && percentage !== undefined ? `${prefix}${Math.round(percentage)}%${suffix}` : 'Unknown %';
-  const usedStr = usedTokens ? `${prefix}${Math.round(usedTokens).toLocaleString()} tokens${suffix}` : 'Unknown';
+  const usedStr = typeof usedTokens === 'number' && Number.isFinite(usedTokens)
+    ? `${prefix}${Math.round(usedTokens).toLocaleString()} tokens${suffix}`
+    : 'Unknown';
   const limitStr = contextLimit ? `${Math.round(contextLimit).toLocaleString()} tokens` : 'Unknown limit';
 
   let md = `# Checkpoint Export: ${title}\n`;
@@ -69,7 +72,7 @@ export function buildCheckpointMarkdown(messages = [], options = {}) {
   md += `- **Source**: ${meta.sourceLabel}\n`;
   md += `- **Evidence**: ${meta.evidenceType}\n`;
   md += `- **Context Utilization**: ${usedStr} / ${limitStr} (${pctStr})\n`;
-  md += `- **Exported Messages**: ${selected.length} user message(s) (last ${Math.min(range, selected.length)})\n\n`;
+  md += `- **Exported Messages**: ${selected.length} user message(s) (last ${Math.min(safeRange, selected.length)})\n\n`;
   md += `---\n\n`;
 
   // Selected Messages

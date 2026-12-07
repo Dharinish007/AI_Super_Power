@@ -71,9 +71,14 @@ export function runBundleIntegrityTests() {
   );
 
   const panelPath = path.join(rootDir, 'sidepanel', 'sidepanel.js');
+  const panelContent = fs.readFileSync(panelPath, 'utf8');
   assert(
-    fs.readFileSync(panelPath, 'utf8').replace(/\r\n/g, '\n') === bundledSidePanel.replace(/\r\n/g, '\n'),
+    panelContent.replace(/\r\n/g, '\n') === bundledSidePanel.replace(/\r\n/g, '\n'),
     'sidepanel/sidepanel.js is up to date with its sources (run `npm run build`)'
+  );
+  assert(
+    /function\s+resolveExportMeta\b/.test(panelContent),
+    'sidepanel/sidepanel.js includes resolveExportMeta from src/engine/export/types.js'
   );
 
   // 4. Bundle parses cleanly without SyntaxErrors

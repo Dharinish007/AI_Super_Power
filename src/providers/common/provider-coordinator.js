@@ -405,7 +405,7 @@ export class ProviderCoordinator {
     if (!store) return;
 
     if (p.name === 'Claude' || p.name === 'Gemini') {
-      const winKey = `limits:${p.name}:window`;
+      const winKey = this._limitKey('window');
       store.get(winKey).then(r => {
         if (r?.[winKey] && !this._storedWindow) this._storedWindow = r[winKey];
       }).catch(() => {});
@@ -414,15 +414,15 @@ export class ProviderCoordinator {
     if (!p.limitStreamSource) return;
     const key = this._limitKey();
     const accountKey = this._limitKey('account');
-    const fallbackStreamKey = `limits:${p.name}`;
-    const fallbackAccountKey = `limits:${p.name}:account`;
+    const org = this._getOrgScope();
+    const keysToRead = org ? [key, accountKey] : [key, accountKey, `limits:${p.name}`, `limits:${p.name}:account`];
 
-    store.get([key, accountKey, fallbackStreamKey, fallbackAccountKey]).then(r => {
-      const streamData = r?.[key] || r?.[fallbackStreamKey];
+    store.get(keysToRead).then(r => {
+      const streamData = r?.[key] || (!org ? r?.[`limits:${p.name}`] : null);
       if (streamData && (!this._streamLimits || (streamData.at || 0) >= (this._streamLimits.at || 0))) {
         this._streamLimits = streamData;
       }
-      const accountData = r?.[accountKey] || r?.[fallbackAccountKey];
+      const accountData = r?.[accountKey] || (!org ? r?.[`limits:${p.name}:account`] : null);
       if (accountData && (!this._accountLimits || (accountData.at || 0) >= (this._accountLimitsAt || 0))) {
         this._accountLimits = accountData.limits;
         this._accountLimitsAt = accountData.at;
@@ -472,7 +472,9 @@ export class ProviderCoordinator {
     if (typeof window === 'undefined') return;
     const store = typeof chrome !== 'undefined' ? chrome.storage?.local : null;
     this._loadStoredLimits();
-    window.addEventListener('message', (e) => {
+    if (!p.limitStreamSource || typeof p.parseMessageLimit !== 'function') return;
+    this._onLimitMessage = (e) => {
+      if (e.source && e.source !== window) return;
       if (e.origin && typeof location !== 'undefined' && e.origin !== location.origin) return;
       const data = e.data;
       if (!data || typeof data !== 'object') return;
@@ -485,10 +487,12 @@ export class ProviderCoordinator {
       if (!limits || !limits.length) return;
       this._streamLimits = { limits, at: Date.now() };
       const key = this._limitKey();
-      const fallbackKey = `limits:${p.name}`;
-      store?.set({ [key]: this._streamLimits, [fallbackKey]: this._streamLimits }).catch(() => {});
+      const org = this._getOrgScope();
+      const payload = org ? { [key]: this._streamLimits } : { [key]: this._streamLimits, [`limits:${p.name}`]: this._streamLimits };
+      store?.set(payload).catch(() => {});
       this.handleDOMChange();
-    });
+    };
+    window.addEventListener('message', this._onLimitMessage);
   }
 
   /**
@@ -531,7 +535,7 @@ export class ProviderCoordinator {
       const { limit: sessionLimit, window } = this.provider.resolveSessionWindow(messages, model, now, this._storedWindow);
       if (window && typeof chrome !== 'undefined' && chrome.storage?.local) {
         this._storedWindow = window;
-        const winKey = `limits:${this.provider.name}:window`;
+        const winKey = this._limitKey('window');
         chrome.storage.local.set({ [winKey]: window }).catch(() => {});
       }
       const existingSessionIdx = limits.findIndex(l => l.id === '5h' || l.key === '5h' || l.key === 'session');
@@ -576,6 +580,7 @@ export class ProviderCoordinator {
         this._streamLimits = null;
         this._accountLimits = null;
         this._accountLimitsAt = 0;
+        this._storedWindow = null;
         this._api = null;
         this._apiFailure = null;
         this._loadStoredLimits();

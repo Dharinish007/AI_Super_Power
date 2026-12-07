@@ -53,7 +53,7 @@ export function formatBlockToMarkdown(block) {
     }
 
     case 'heading': {
-      const lvl = Math.max(1, Math.min(6, block.level || 1));
+      const lvl = Math.max(1, Math.min(6, Math.round(Number(block.level) || 1)));
       const hashes = '#'.repeat(lvl);
       const txt = String(block.text || '').trim();
       return `${hashes} ${txt}\n\n`;
@@ -164,9 +164,8 @@ export function toMarkdown(data, options = {}) {
   if (includeHeader) {
     const title = data?.title || 'Conversation Export';
     const meta = resolveExportMeta(data);
-    const dateStr = data?.exportedAt
-      ? new Date(data.exportedAt).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
-      : new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    const parsedExportDate = data?.exportedAt ? new Date(data.exportedAt) : new Date();
+    const dateStr = (Number.isFinite(parsedExportDate.getTime()) ? parsedExportDate : new Date()).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 
     parts.push(`# Chat Export: ${title}`);
     parts.push(`- **Provider:** ${meta.provider}`);
@@ -194,8 +193,11 @@ export function toMarkdown(data, options = {}) {
     else if (role === 'tool') roleLabel = '🔧 Tool Output';
 
     let timeLabel = '';
-    if (includeTimestamps && typeof msg.createdAt === 'number') {
-      timeLabel = ` · *${new Date(msg.createdAt).toISOString().replace('T', ' ').slice(0, 19)} UTC*`;
+    if (includeTimestamps && typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt)) {
+      const msgDate = new Date(msg.createdAt);
+      if (Number.isFinite(msgDate.getTime())) {
+        timeLabel = ` · *${msgDate.toISOString().replace('T', ' ').slice(0, 19)} UTC*`;
+      }
     }
 
     parts.push(`### ${roleLabel}${timeLabel}\n`);

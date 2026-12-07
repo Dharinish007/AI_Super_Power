@@ -84,26 +84,6 @@ export const RAIL_STYLES = `
     --ext-rail-shadow: 0 4px 14px rgba(20, 20, 19, 0.10);
   }
 
-  .ext-rail-overflow {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 4px;
-    padding-right: 6px;
-    height: 8px;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .ext-rail-overflow.ext-rail-visible {
-    opacity: 1;
-  }
-  .ext-rail-overflow-dot {
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background: var(--ext-rail-dot);
-  }
-
   .ext-rail-list {
     list-style: none;
     display: flex;
@@ -260,7 +240,6 @@ export const RAIL_STYLES = `
   }
 
   /* Narrow viewport collapse (< 900px): dots only, no labels */
-  .ext-rail-root.ext-rail-narrow .ext-rail-label,
   .ext-rail-root.ext-rail-narrow .ext-rail-num,
   .ext-rail-root.ext-rail-narrow .ext-rail-status {
     display: none;
@@ -276,8 +255,5 @@ export const RAIL_STYLES = `
   .ext-rail-root.ext-rail-narrow .ext-rail-btn.ext-rail-active .ext-rail-bar {
     width: 10px;
     height: 10px;
-  }
-  .ext-rail-root.ext-rail-narrow .ext-rail-overflow {
-    padding-left: 2px;
   }
 `;

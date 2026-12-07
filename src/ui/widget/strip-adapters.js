@@ -85,7 +85,7 @@ export function claudeAdapter(viewState = {}, _settings = {}) {
       };
     } else {
       context = {
-        used: 0,
+        used: undefined,
         limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : undefined,
         source: 'estimated'
       };
@@ -100,6 +100,7 @@ export function claudeAdapter(viewState = {}, _settings = {}) {
       context,
       msgsLeft,
       provider: 'Claude',
+      usageEvidenceType: viewState.usageEvidenceType,
       breakdown: {
         user: viewState.stats?.user,
         assistant: viewState.stats?.assistant,
@@ -177,7 +178,7 @@ export function geminiAdapter(viewState = {}, _settings = {}) {
       };
     } else {
       context = {
-        used: 0,
+        used: undefined,
         limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : undefined,
         source: 'estimated'
       };
@@ -189,6 +190,7 @@ export function geminiAdapter(viewState = {}, _settings = {}) {
       msgsLeft: undefined, // Gemini shows NO message count!
       rightNote,
       provider: 'Gemini',
+      usageEvidenceType: viewState.usageEvidenceType,
       breakdown: {
         user: viewState.stats?.user,
         assistant: viewState.stats?.assistant,
@@ -253,7 +255,7 @@ export function chatgptAdapter(viewState = {}, settings = {}) {
     // Use model contextWindow from widget state if available.
     const usedTokens = (typeof viewState.usedTokens === 'number' && Number.isFinite(viewState.usedTokens))
       ? viewState.usedTokens
-      : 0;
+      : undefined;
 
     const contextLimit = viewState.contextLimit && Number.isFinite(viewState.contextLimit) && viewState.contextLimit > 0
       ? viewState.contextLimit
@@ -293,6 +295,7 @@ export function chatgptAdapter(viewState = {}, settings = {}) {
       msgsLeft: undefined,
       rightNote: null,
       provider: 'ChatGPT',
+      usageEvidenceType: viewState.usageEvidenceType,
       breakdown: {
         user: viewState.stats?.user,
         assistant: viewState.stats?.assistant,

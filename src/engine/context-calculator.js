@@ -70,8 +70,13 @@ export class ContextCalculator {
     //    fixed context (hidden + attachments); the newest turn is always kept.
     let lastUser = -1;
     for (let i = history.length - 1; i >= 0; i--) if (history[i].role === 'user') { lastUser = i; break; }
-    const staleTools = input.dropStaleTools ? history.filter((m, i) => m.role === 'tool' && i < lastUser) : [];
-    const live = staleTools.length ? history.filter(m => !staleTools.includes(m)) : history;
+    const staleTools = [];
+    const live = input.dropStaleTools
+      ? history.filter((m, i) => {
+          if (m.role === 'tool' && i < lastUser) { staleTools.push(m); return false; }
+          return true;
+        })
+      : history;
     let messages = live;
     let outOfWindow = [];
     if (input.fitToWindow && contextWindow) {
@@ -139,7 +144,7 @@ export class ContextCalculator {
     // Confidence evaluation with evidence-based factors (Group E + F)
     const confidence = ConfidenceEngine.evaluate({
       // An unrecognized slug is displayed by name but is not "known": it has no limit
-      isModelKnown: model.id !== 'unknown' && model.recognized !== false,
+      isModelKnown: Boolean(model.id) && model.id !== 'unknown' && model.recognized !== false,
       isLimitVerified: Boolean(contextWindow) && model.limitStatus !== 'UNVERIFIED',
       contextLimit: contextWindow,
       planTier,
@@ -168,7 +173,7 @@ export class ContextCalculator {
         encoding: model.encoding || 'o200k_base',
         contextWindow,
         limitStatus: model.limitStatus || (contextWindow ? 'VERIFIED' : 'UNKNOWN'),
-        recognized: model.recognized !== false && model.id !== 'unknown'
+        recognized: model.recognized !== false && Boolean(model.id) && model.id !== 'unknown'
       },
       plan: { tier: planTier, source: planSource },
       tokens: {

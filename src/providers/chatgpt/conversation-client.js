@@ -198,8 +198,6 @@ export class ConversationClient {
           response = await doFetch();
         }
 
-        if (timeoutId) clearTimeout(timeoutId);
-
         if (!response.ok) {
           const status = response.status;
           let errorMessage = `HTTP error ${status}`;
@@ -234,11 +232,11 @@ export class ConversationClient {
         return { success: true, data: rawData };
 
       } catch (err) {
-        if (timeoutId) clearTimeout(timeoutId);
-
-        const isAbort = err.name === 'AbortError';
-        const errorMessage = isAbort ? 'Request timed out after 8s' : (err.message || 'Network fetch failure');
+        const isAbort = err?.name === 'AbortError';
+        const errorMessage = isAbort ? 'Request timed out after 8s' : (err?.message || 'Network fetch failure');
         return { success: false, error: errorMessage, isNetworkError: true };
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
     })();
 

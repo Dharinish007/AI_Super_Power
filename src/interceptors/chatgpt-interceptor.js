@@ -288,7 +288,7 @@
                 for (const tool of tools) {
                   if (!tool || detectedTools.includes(tool)) continue;
                   detectedTools.push(tool);
-                  emit('TOOL_INVOKED', { streamId, toolName: tool, timestamp: Date.now() });
+                  emit('TOOL_INVOKED', { streamId, conversationId: meta.conversationId, toolName: tool, timestamp: Date.now() });
                 }
 
                 if (msg.content && Array.isArray(msg.content.parts)) {
@@ -333,7 +333,7 @@
         streamId,
         conversationId: meta.conversationId,
         messageId: currentMessageId,
-        error: safeString(err.message, 200),
+        error: safeString(err?.message, 200),
         timestamp: Date.now()
       });
     } finally {
@@ -414,7 +414,7 @@
         dispatchNetworkEvent('INTERCEPTION_ERROR', {
           type: 'FETCH_FAILED',
           endpoint,
-          error: safeString(networkErr.message, 200),
+          error: safeString(networkErr?.message, 200),
           timestamp: Date.now()
         });
         throw networkErr;
@@ -431,8 +431,8 @@
           });
         }
 
-        // Handle streaming response: POST /backend-api/conversation
-        if (CONVERSATION_POST_RE.test(endpoint) && method === 'POST') {
+        // Handle streaming response: POST /backend-api/conversation (skip failed 4xx/5xx responses)
+        if (CONVERSATION_POST_RE.test(endpoint) && method === 'POST' && response.status < 400) {
           if (response.body && !response.bodyUsed) {
             try {
               const cloned = response.clone();
@@ -441,7 +441,7 @@
               dispatchNetworkEvent('INTERCEPTION_ERROR', {
                 type: 'STREAM_CLONE_ERROR',
                 endpoint,
-                error: safeString(cloneErr.message, 200),
+                error: safeString(cloneErr?.message, 200),
                 timestamp: Date.now()
               });
             }
@@ -523,7 +523,7 @@
         dispatchNetworkEvent('INTERCEPTION_ERROR', {
           type: 'RESPONSE_INSPECTION_ERROR',
           endpoint,
-          error: safeString(inspectErr.message, 200),
+          error: safeString(inspectErr?.message, 200),
           timestamp: Date.now()
         });
       }

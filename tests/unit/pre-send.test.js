@@ -45,6 +45,16 @@ export function runPreSendTests() {
   estimator.attach(mockInput);
   assert('Attaches input listener', typeof listeners['input'] === 'function');
 
+  // Regression: calling attach() repeatedly with the same element does not clear debounce timer or re-bind
+  let removeCount = 0;
+  const origRemove = mockInput.removeEventListener;
+  mockInput.removeEventListener = (type) => { removeCount++; origRemove(type); };
+  listeners['input']();
+  const pendingTimer = estimator._timer;
+  estimator.attach(mockInput);
+  assert('Re-attaching same element keeps debounce timer and avoids listener churn',
+    removeCount === 0 && estimator._timer === pendingTimer && pendingTimer !== null);
+
   estimator.detach();
   assert('Detaches listeners on detach()', listeners['input'] === undefined);
 

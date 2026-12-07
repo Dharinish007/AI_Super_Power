@@ -163,7 +163,8 @@ export class ConfidenceEngine {
             text: `Context limit for plan ${planTier} is unverified by OpenAI documentation${contextLimit ? '' : ' (no published limit; window UNKNOWN)'}`
           });
         } else if (effectivePlanKnown && isLimitVerified) {
-          factors.push({ type: 'positive', text: `Verified ${planTier.toUpperCase()} plan context limit` });
+          const tierLabel = typeof planTier === 'string' && planTier ? planTier.toUpperCase() : 'UNKNOWN';
+          factors.push({ type: 'positive', text: `Verified ${tierLabel} plan context limit` });
         }
       }
     } else {

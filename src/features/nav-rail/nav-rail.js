@@ -52,7 +52,6 @@ export class ClaudeNavRail {
     this._observer = null;
     this._themeObserver = null;
     this._intersectionObserver = null;
-    this._visibleSet = new Set();
 
     this._onScroll = this._onScroll.bind(this);
     this._onResize = this._onResize.bind(this);
@@ -126,9 +125,13 @@ export class ClaudeNavRail {
     clearTimeout(this._pressTimer);
     clearTimeout(this._mutationTimer);
     clearTimeout(this._highlightTimer);
-    if (this._scrollRaf && this.win?.cancelAnimationFrame) {
-      this.win.cancelAnimationFrame(this._scrollRaf);
+    if (this._scrollRaf) {
+      if (this._scrollRafIsTimeout) clearTimeout(this._scrollRaf);
+      else this.win?.cancelAnimationFrame?.(this._scrollRaf);
+      this._scrollRaf = null;
     }
+    this._mql?.removeEventListener?.('change', this._onThemeChange);
+    this._mql = null;
     this._observer?.disconnect();
     this._themeObserver?.disconnect();
     this._intersectionObserver?.disconnect();
@@ -152,7 +155,8 @@ export class ClaudeNavRail {
     if (this.win) {
       this.win.addEventListener('scroll', this._onScroll, { passive: true, capture: true });
       this.win.addEventListener('resize', this._onResize, { passive: true });
-      this.win.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', this._onThemeChange);
+      this._mql = this.win.matchMedia?.('(prefers-color-scheme: dark)') || null;
+      this._mql?.addEventListener?.('change', this._onThemeChange);
     }
     this.doc?.addEventListener('pointerdown', this._onOutsidePointer, true);
     this.doc?.addEventListener('pointermove', this._onPointerMove, true);
@@ -184,11 +188,7 @@ export class ClaudeNavRail {
 
     if (typeof IntersectionObserver !== 'undefined') {
       this._intersectionObserver = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (entry.isIntersecting) this._visibleSet.add(entry.target);
-            else this._visibleSet.delete(entry.target);
-          }
+        () => {
           this._scheduleScrollUpdate();
         },
         { threshold: [0, 0.25] }
@@ -287,7 +287,13 @@ export class ClaudeNavRail {
    * @param {Array<{ id?: string, text?: string }>} apiMessages
    */
   setAuthoritativeMessages(apiMessages) {
-    this._apiMessages = Array.isArray(apiMessages) && apiMessages.length > 0 ? apiMessages : null;
+    const next = Array.isArray(apiMessages) && apiMessages.length > 0 ? apiMessages : null;
+    const sig = next
+      ? `${next.length}|${next[0]?.id || ''}|${next[next.length - 1]?.id || ''}|${(next[next.length - 1]?.text || '').length}`
+      : '';
+    this._apiMessages = next;
+    if (sig === this._lastApiSig && (this.messages.length > 0 || !sig)) return;
+    this._lastApiSig = sig;
     this.refresh();
   }
 
@@ -372,7 +378,6 @@ export class ClaudeNavRail {
 
     if (this._intersectionObserver) {
       this._intersectionObserver.disconnect();
-      this._visibleSet.clear();
       for (const msg of this.messages) {
         if (msg.element) this._intersectionObserver.observe(msg.element);
       }
@@ -389,7 +394,9 @@ export class ClaudeNavRail {
 
   _scheduleScrollUpdate() {
     if (this._scrollRaf || this.messages.length === 0) return;
-    const raf = this.win?.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+    const hasRaf = typeof this.win?.requestAnimationFrame === 'function';
+    this._scrollRafIsTimeout = !hasRaf;
+    const raf = hasRaf ? this.win.requestAnimationFrame.bind(this.win) : ((fn) => setTimeout(fn, 16));
     this._scrollRaf = raf(() => {
       this._scrollRaf = null;
       const changed = this._updateActiveFromScroll();
@@ -410,7 +417,6 @@ export class ClaudeNavRail {
     const dir = e.deltaY > 0 ? 1 : -1;
     const next = Math.max(0, Math.min(this.messages.length - 1, this.activeIndex + dir));
     if (next !== this.activeIndex) {
-      this._lastNavDir = dir;
       this.activeIndex = next;
       this.activeId = this.messages[next].id;
       this._render();

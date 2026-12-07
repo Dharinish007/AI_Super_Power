@@ -421,6 +421,7 @@ export async function runStripComponentTests() {
     });
     assert('Claude error Weekly row shows error/unavailable state and never 0%',
       comp.weeklyWrap && comp.weeklyWrap.textContent.includes('Unavailable') && !comp.weeklyWrap.textContent.includes('0%'));
+    comp.destroy();
 
   } finally {
     globalThis.document = origDoc;

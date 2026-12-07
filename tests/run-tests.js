@@ -21,6 +21,7 @@ import { runConfidenceDiagnosticsTests } from './unit/confidence-diagnostics.tes
 import { runProvidersTests } from './unit/providers.test.js';
 import { runPerformanceTests } from './unit/performance.test.js';
 import { runCapsuleTests } from './unit/capsule.test.js';
+import { runMemoryTests } from './unit/memory.test.js';
 import { runGemmaTokenizerTests } from './unit/gemma-tokenizer.test.js';
 import { runSettingsTests } from './unit/settings.test.js';
 import { runPageActionsTests } from './unit/page-actions.test.js';
@@ -66,6 +67,7 @@ const SUITES = [
   runProvidersTests, // Claude + Gemini adapters
   runPerformanceTests, // Fast paths are exactly equivalent to the slow ones
   runCapsuleTests, // Prompt, reply parsing, local store, chat-box insertion
+  runMemoryTests, // Secret guard, Learn prompt and reply parsing, inbox, approve-by-key, insert format
   runGemmaTokenizerTests, // Gemma 4 tokenizer (Gemini) == reference implementation
   runSettingsTests, // Settings defaults, normalize, read/write with repair
   runPageActionsTests, // The in-page Page: read the chat, fill the box, wait for a Capsule

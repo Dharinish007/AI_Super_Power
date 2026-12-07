@@ -1677,7 +1677,8 @@ class ConfidenceEngine {
             text: `Context limit for plan ${planTier} is unverified by OpenAI documentation${contextLimit ? '' : ' (no published limit; window UNKNOWN)'}`
           });
         } else if (effectivePlanKnown && isLimitVerified) {
-          factors.push({ type: 'positive', text: `Verified ${planTier.toUpperCase()} plan context limit` });
+          const tierLabel = typeof planTier === 'string' && planTier ? planTier.toUpperCase() : 'UNKNOWN';
+          factors.push({ type: 'positive', text: `Verified ${tierLabel} plan context limit` });
         }
       }
     } else {
@@ -1838,8 +1839,13 @@ class ContextCalculator {
     //    fixed context (hidden + attachments); the newest turn is always kept.
     let lastUser = -1;
     for (let i = history.length - 1; i >= 0; i--) if (history[i].role === 'user') { lastUser = i; break; }
-    const staleTools = input.dropStaleTools ? history.filter((m, i) => m.role === 'tool' && i < lastUser) : [];
-    const live = staleTools.length ? history.filter(m => !staleTools.includes(m)) : history;
+    const staleTools = [];
+    const live = input.dropStaleTools
+      ? history.filter((m, i) => {
+          if (m.role === 'tool' && i < lastUser) { staleTools.push(m); return false; }
+          return true;
+        })
+      : history;
     let messages = live;
     let outOfWindow = [];
     if (input.fitToWindow && contextWindow) {
@@ -1907,7 +1913,7 @@ class ContextCalculator {
     // Confidence evaluation with evidence-based factors (Group E + F)
     const confidence = ConfidenceEngine.evaluate({
       // An unrecognized slug is displayed by name but is not "known": it has no limit
-      isModelKnown: model.id !== 'unknown' && model.recognized !== false,
+      isModelKnown: Boolean(model.id) && model.id !== 'unknown' && model.recognized !== false,
       isLimitVerified: Boolean(contextWindow) && model.limitStatus !== 'UNVERIFIED',
       contextLimit: contextWindow,
       planTier,
@@ -1936,7 +1942,7 @@ class ContextCalculator {
         encoding: model.encoding || 'o200k_base',
         contextWindow,
         limitStatus: model.limitStatus || (contextWindow ? 'VERIFIED' : 'UNKNOWN'),
-        recognized: model.recognized !== false && model.id !== 'unknown'
+        recognized: model.recognized !== false && Boolean(model.id) && model.id !== 'unknown'
       },
       plan: { tier: planTier, source: planSource },
       tokens: {
@@ -2540,7 +2546,7 @@ function formatBlockToMarkdown(block) {
     }
 
     case 'heading': {
-      const lvl = Math.max(1, Math.min(6, block.level || 1));
+      const lvl = Math.max(1, Math.min(6, Math.round(Number(block.level) || 1)));
       const hashes = '#'.repeat(lvl);
       const txt = String(block.text || '').trim();
       return `${hashes} ${txt}\n\n`;
@@ -2651,9 +2657,8 @@ function toMarkdown(data, options = {}) {
   if (includeHeader) {
     const title = data?.title || 'Conversation Export';
     const meta = resolveExportMeta(data);
-    const dateStr = data?.exportedAt
-      ? new Date(data.exportedAt).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
-      : new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    const parsedExportDate = data?.exportedAt ? new Date(data.exportedAt) : new Date();
+    const dateStr = (Number.isFinite(parsedExportDate.getTime()) ? parsedExportDate : new Date()).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 
     parts.push(`# Chat Export: ${title}`);
     parts.push(`- **Provider:** ${meta.provider}`);
@@ -2681,8 +2686,11 @@ function toMarkdown(data, options = {}) {
     else if (role === 'tool') roleLabel = '🔧 Tool Output';
 
     let timeLabel = '';
-    if (includeTimestamps && typeof msg.createdAt === 'number') {
-      timeLabel = ` · *${new Date(msg.createdAt).toISOString().replace('T', ' ').slice(0, 19)} UTC*`;
+    if (includeTimestamps && typeof msg.createdAt === 'number' && Number.isFinite(msg.createdAt)) {
+      const msgDate = new Date(msg.createdAt);
+      if (Number.isFinite(msgDate.getTime())) {
+        timeLabel = ` · *${msgDate.toISOString().replace('T', ' ').slice(0, 19)} UTC*`;
+      }
     }
 
     parts.push(`### ${roleLabel}${timeLabel}\n`);
@@ -3199,7 +3207,7 @@ function formatBlockToHtml(block) {
     }
 
     case 'heading': {
-      const lvl = Math.max(1, Math.min(6, block.level || 1));
+      const lvl = Math.max(1, Math.min(6, Math.round(Number(block.level) || 1)));
       const safe = escapeHtml(String(block.text || '').trim());
       return `<h${lvl} class="block-heading">${safe}</h${lvl}>`;
     }
@@ -3325,7 +3333,7 @@ function toPrintHtml(data, options = {}) {
 
   // 2. Metadata Banner
   if (includeHeader) {
-    const isDomFallback = safeData.source === 'dom' || safeData.isPartial === true;
+    const isDomFallback = meta.sourceType === 'dom' || safeData.isPartial === true;
     const totalTurns = typeof safeData.authoritativeTurnCount === 'number'
       ? safeData.authoritativeTurnCount
       : messages.length;
@@ -3374,7 +3382,10 @@ function toPrintHtml(data, options = {}) {
   } else {
     for (const msg of messages) {
       const role = (msg && msg.role) || 'assistant';
-      const roleLabel = role === 'user' ? 'User' : escapeHtml(provider || 'Assistant');
+      const roleLabel = role === 'user' ? 'User'
+        : role === 'system' ? 'System'
+        : role === 'tool' ? 'Tool Output'
+        : escapeHtml(provider || 'Assistant');
       const timeStr = msg && msg.createdAt ? new Date(msg.createdAt).toLocaleTimeString() : '';
       const blocks = Array.isArray(msg && msg.blocks) ? msg.blocks : [];
 
@@ -3456,10 +3467,11 @@ function sanitizeSheetName(raw, fallbackIndex = 1) {
     return `Table ${fallbackIndex}`;
   }
 
-  // Max 31 characters
+  // Max 31 characters, then strip any trailing quote exposed by truncation
   if (cleaned.length > 31) {
     cleaned = cleaned.slice(0, 31).trim();
   }
+  cleaned = cleaned.replace(/^'+|'+$/g, '').trim();
 
   return cleaned || `Table ${fallbackIndex}`;
 }
@@ -3589,9 +3601,12 @@ function toTables(data) {
  * @param {string|number|null|undefined} text
  * @returns {string}
  */
+const XML_ILLEGAL_RE = new RegExp(`[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\uFFFE\\uFFFF]`, 'g');
+
 function escapeXml(text) {
   if (text === null || text === undefined) return '';
   return String(text)
+    .replace(XML_ILLEGAL_RE, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -3793,8 +3808,10 @@ function buildWorksheetXml(headers, rows) {
     xml += `    <row r="${rowNum}">\n`;
     headers.forEach((h, colIdx) => {
       const ref = `${colToLetter(colIdx)}${rowNum}`;
-      const safe = escapeXml(String(h || '').slice(0, MAX_CELL_LENGTH));
-      xml += `      <c r="${ref}" s="1" t="inlineStr"><is><t>${safe}</t></is></c>\n`;
+      const strVal = String(h ?? '').slice(0, MAX_CELL_LENGTH);
+      const style = isFormulaRisk(strVal) ? '2' : '1';
+      const safe = escapeXml(strVal);
+      xml += `      <c r="${ref}" s="${style}" t="inlineStr"><is><t>${safe}</t></is></c>\n`;
     });
     xml += '    </row>\n';
     rowNum++;
@@ -3808,7 +3825,7 @@ function buildWorksheetXml(headers, rows) {
       cells.forEach((val, colIdx) => {
         const ref = `${colToLetter(colIdx)}${rowNum}`;
 
-        if (typeof val === 'number' && !Number.isNaN(val)) {
+        if (typeof val === 'number' && Number.isFinite(val)) {
           xml += `      <c r="${ref}" s="0"><v>${val}</v></c>\n`;
         } else {
           let strVal = String(val !== undefined && val !== null ? val : '');
@@ -3915,13 +3932,15 @@ function toExcel(data, extractedTables = null) {
   // 3. Add Notes sheet if no tables exist OR if unsupported items exist
   if (sheetsToGenerate.length === 0 || unsupportedItems.length > 0) {
     const meta = resolveExportMeta(safeData);
+    const parsedExportDate = safeData.exportedAt ? new Date(safeData.exportedAt) : new Date();
+    const exportedAtIso = Number.isFinite(parsedExportDate.getTime()) ? parsedExportDate.toISOString() : new Date().toISOString();
     const noteRows = [
       ['Title', safeData.title || 'Untitled Conversation'],
       ['Provider', meta.provider],
       ['Model', meta.model],
       ['Source', meta.sourceLabel],
       ['Evidence', meta.evidenceType],
-      ['Exported At', safeData.exportedAt ? new Date(safeData.exportedAt).toISOString() : new Date().toISOString()],
+      ['Exported At', exportedAtIso],
       ['Total Messages', messages.length],
       ['Total Tables', tables.length]
     ];
@@ -3938,8 +3957,13 @@ function toExcel(data, extractedTables = null) {
       });
     }
 
+    const usedNames = new Set(sheetsToGenerate.map(s => String(s.name).toLowerCase()));
+    let notesName = 'Notes';
+    let suffixNum = 2;
+    while (usedNames.has(notesName.toLowerCase())) notesName = `Notes (${suffixNum++})`;
+
     sheetsToGenerate.push({
-      name: 'Notes',
+      name: notesName,
       headers: ['Property', 'Details'],
       rows: noteRows
     });
@@ -4115,6 +4139,7 @@ class RequestObserver {
           break;
 
         case 'TOOL_INVOKED':
+          if (this._isForeign(payload)) break;
           this._handleToolInvoked(payload);
           break;
 
@@ -4590,10 +4615,13 @@ async function migrateSettings(area) {
 
 const CAPSULE_START = '=== CAPSULE START ===';
 const CAPSULE_END = '=== CAPSULE END ===';
+const CAPSULE_MARKERS = Object.freeze({ start: CAPSULE_START, end: CAPSULE_END });
 const CAPSULE_MAX_SELECTION = 4000;
 const CAPSULES_KEY = 'capsules';
 const SKILLS_KEY = 'skills';
 const CAPSULE_HANDOFF_KEY = 'capsuleHandoff';
+/** Memory categories (src/core/memory.js); the shared store keeps `category` / `key` only when valid. */
+const MEMORY_CATEGORIES = ['profile', 'preference', 'project', 'instruction', 'skill', 'decision', 'other'];
 // Hand-off conversation size: ~15K tokens, fits even Gemini's free 32K window with room for the reply
 const CAPSULE_MAX_TRANSCRIPT = 60000;
 const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
@@ -4754,8 +4782,9 @@ function buildQuickCapsule(messages) {
  * @returns {Promise<{ title: string, body: string }|null>}
  */
 async function quickCapsule(selection, getTranscript) {
-  return selection
-    ? { title: selection.split('\n').find(l => l.trim()).trim().slice(0, 60), body: selection }
+  const firstLine = typeof selection === 'string' ? selection.split('\n').find(l => l.trim()) : null;
+  return firstLine
+    ? { title: firstLine.trim().slice(0, 60), body: selection }
     : buildQuickCapsule(await getTranscript());
 }
 
@@ -4779,15 +4808,16 @@ async function clearHandoff(area) {
 
 /**
  * @param {string} text Reply text
- * @param {{ loose?: boolean }} [opts] loose: no markers needed (the whole reply is the Capsule)
+ * @param {{ loose?: boolean, markers?: { start: string, end: string } }} [opts] loose: no markers needed
+ *   (the whole reply is the Capsule); markers: other START / END lines (Memory's Learn reply)
  * @returns {{ title: string, body: string }|null} null when there is no complete Capsule
  */
-function parseCapsule(text, { loose = false } = {}) {
+function parseCapsule(text, { loose = false, markers = CAPSULE_MARKERS } = {}) {
   const src = String(text || '').replace(/\r\n?/g, '\n');
-  const start = src.indexOf(CAPSULE_START);
-  const end = start < 0 ? -1 : src.indexOf(CAPSULE_END, start + CAPSULE_START.length);
+  const start = src.indexOf(markers.start);
+  const end = start < 0 ? -1 : src.indexOf(markers.end, start + markers.start.length);
   if (!loose && end < 0) return null; // No START, or the reply is still streaming
-  let body = src.slice(start < 0 ? 0 : start + CAPSULE_START.length, end < 0 ? undefined : end).trim();
+  let body = src.slice(start < 0 ? 0 : start + markers.start.length, end < 0 ? undefined : end).trim();
   // A fence the AI put inside the markers (opening and closing pair); fences in Key snippets stay
   const fence = body.match(/^(`{3,})[\w-]*\n/);
   if (fence && body.endsWith(`\n${fence[1]}`)) body = body.slice(fence[0].length, -fence[1].length - 1).trim();
@@ -4819,12 +4849,13 @@ function latestReplyText(doc, replySelector) {
  * @param {Document} doc
  * @param {string} replySelector Matches assistant replies (never the user's prompt, which holds the markers too)
  * @param {string|null} [ignoreBody] Body of a Capsule already on the page before this one was asked for
+ * @param {{ start: string, end: string }} [markers] START / END lines to look for (default: Capsule's)
  */
-function readLatestCapsule(doc, replySelector, ignoreBody = null) {
+function readLatestCapsule(doc, replySelector, ignoreBody = null, markers = CAPSULE_MARKERS) {
   if (!doc || !replySelector) return null;
   const replies = doc.querySelectorAll(replySelector);
   for (let i = replies.length - 1; i >= Math.max(0, replies.length - CAPSULE_REPLIES_SCANNED); i--) {
-    const capsule = parseCapsule(replies[i].innerText || replies[i].textContent);
+    const capsule = parseCapsule(replies[i].innerText || replies[i].textContent, { markers });
     if (capsule) return capsule.body === ignoreBody ? null : capsule;
   }
   return null;
@@ -4885,6 +4916,21 @@ const STARTER_SKILLS = [
 
 const newCapsuleId = () => (globalThis.crypto?.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
 
+/** Memory key "category.topic-with-dashes" (topic <= 40 characters), or null. */
+function normalizeMemoryKey(input) {
+  if (typeof input !== 'string') return null;
+  const [cat, ...rest] = input.trim().toLowerCase().split('.');
+  const topic = rest.join('-').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  return MEMORY_CATEGORIES.includes(cat) && topic ? `${cat}.${topic}` : null;
+}
+
+/** Memory-only fields: given ones replace, missing ones are kept; absent when never set (Capsules, Skills). */
+function memoryFields(c, old = null) {
+  const category = MEMORY_CATEGORIES.includes(c?.category) ? c.category : old?.category;
+  const key = c?.key !== undefined ? normalizeMemoryKey(c.key) : old?.key;
+  return { ...(category ? { category } : {}), ...(key ? { key } : {}) };
+}
+
 const STORE_WRITE_QUEUES = new WeakMap();
 
 function enqueueStoreWrite(area, key, fn) {
@@ -4907,13 +4953,16 @@ function enqueueStoreWrite(area, key, fn) {
 class CapsuleStore {
   /**
    * @param {{ get: Function, set: Function }} area chrome.storage.local (or a fake with the same API)
-   * @param {{ key?: string, noun?: string }} [opts] Storage key and item name ('Capsule' / 'Skill') for
-   *   defaults, errors and the export file
+   * @param {{ key?: string, noun?: string, plural?: string, reject?: ((item: Object) => string|null)|null }} [opts]
+   *   Storage key, item name ('Capsule' / 'Skill' / 'Memory') and its plural for defaults, errors and the
+   *   export file; `reject` refuses an item (save throws its message, import skips it)
    */
-  constructor(area, { key = CAPSULES_KEY, noun = 'Capsule' } = {}) {
+  constructor(area, { key = CAPSULES_KEY, noun = 'Capsule', plural = `${noun}s`, reject = null } = {}) {
     this.area = area;
     this.key = key;
     this.noun = noun;
+    this.plural = plural;
+    this.reject = reject;
   }
 
   _enqueue(fn) {
@@ -4943,7 +4992,8 @@ class CapsuleStore {
     return this._enqueue(async () => {
       const list = await this.list();
       const now = Date.now();
-      const i = capsule.id ? list.findIndex(c => c.id === capsule.id) : -1;
+      let i = capsule.id ? list.findIndex(c => c.id === capsule.id) : -1;
+      if (i < 0 && typeof capsule.match === 'function') i = list.findIndex(capsule.match);
       const old = i >= 0 ? list[i] : null;
       const item = {
         id: old ? old.id : newCapsuleId(),
@@ -4954,9 +5004,12 @@ class CapsuleStore {
         tags: normalizeTags(capsule.tags ?? old?.tags),
         project: normalizeProject(capsule.project !== undefined ? capsule.project : old?.project),
         pinned: Boolean(capsule.pinned ?? old?.pinned),
+        ...memoryFields(capsule, old),
         createdAt: old ? old.createdAt : now,
         updatedAt: now
       };
+      const why = this.reject?.(item);
+      if (why) throw new Error(why);
       if (i >= 0) list[i] = item; else list.unshift(item);
       await this.area.set({ [this.key]: list });
       return item;
@@ -4991,7 +5044,7 @@ class CapsuleStore {
   async importMany(json, now = Date.now()) {
     return this._enqueue(async () => {
       let data;
-      const wrong = `Not a ${this.noun}s file`;
+      const wrong = `Not a ${this.plural} file`;
       try { data = JSON.parse(json); } catch (e) { throw new Error(wrong, { cause: e }); }
       const items = Array.isArray(data) ? data : data?.[this.key];
       if (!Array.isArray(items)) throw new Error(wrong);
@@ -5001,7 +5054,7 @@ class CapsuleStore {
       for (const raw of items) {
         const c = normalizeCapsule(raw, now, this.noun);
         const i = c ? byId.get(c.id) : undefined;
-        if (!c || (i !== undefined && !(c.updatedAt > list[i].updatedAt))) { counts.skipped++; continue; }
+        if (!c || this.reject?.(c) || (i !== undefined && !(c.updatedAt > list[i].updatedAt))) { counts.skipped++; continue; }
         if (i !== undefined) { list[i] = c; counts.updated++; } else { byId.set(c.id, list.length); list.push(c); counts.added++; }
       }
       list.sort((a, b) => b.createdAt - a.createdAt);
@@ -5013,7 +5066,7 @@ class CapsuleStore {
 
 /** Export file text: every Capsule (or Skill: key 'skills'), newest first. */
 function exportCapsules(list, key = CAPSULES_KEY) {
-  return JSON.stringify({ app: 'ai-context-monitor', version: 1, exportedAt: Date.now(), [key]: list }, null, 2);
+  return JSON.stringify({ app: 'ai-super-powers', version: 1, exportedAt: Date.now(), [key]: list }, null, 2);
 }
 
 /**
@@ -5033,6 +5086,7 @@ function normalizeCapsule(raw, now = Date.now(), noun = 'Capsule') {
     tags: normalizeTags(raw.tags),
     project: normalizeProject(raw.project),
     pinned: raw.pinned === true,
+    ...memoryFields(raw),
     createdAt,
     updatedAt: Math.max(createdAt, time(raw.updatedAt))
   };
@@ -5199,6 +5253,183 @@ async function captureCapsule({ method, page, store, onStatus }) {
 }
 
 
+  // --- src/core/memory.js ---
+  /**
+ * AI Super Powers - Memory
+ *
+ * Short facts about the user, shared by every AI: added by hand, or learned from a chat (the AI lists
+ * facts, the user approves each one in the inbox). Stored by the shared CapsuleStore under MEMORIES_KEY.
+ *
+ *   looksSecret / memoryReject   never store keys, passwords, tokens or card numbers
+ *   buildMemoryPrompt            Learn: text placed in the chat box (the user presses Enter)
+ *   parseMemories                facts from the reply between the MEMORY markers
+ *   readInbox / addToInbox / …   learned facts waiting for ✅ / ❌
+ *   approveMemory                saves a fact; the same key replaces the stored memory
+ *   formatMemoriesForInsert      what Inject puts in the chat box
+ */
+
+
+
+let inboxSeq = 0;
+
+const MEMORIES_KEY = 'memories';
+const MEMORY_INBOX_KEY = 'memoryInbox';
+const MEMORY_MARKERS = Object.freeze({ start: '=== MEMORY START ===', end: '=== MEMORY END ===' });
+const MEMORY_MAX = 500;
+const INBOX_MAX = 50;
+const PROMPT_KEYS_MAX = 100;
+
+const SECRET_PATTERNS = [
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/, // OpenAI / Stripe-style keys
+  /\bAKIA[0-9A-Z]{16}\b/, // AWS access key id
+  /\bgh[pousr]_[A-Za-z0-9]{30,}/, // GitHub tokens
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/, // Slack tokens
+  /\bAIza[0-9A-Za-z_-]{35}\b/, // Google API key
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/, // JWT
+  /\b(?:password|passwd|pwd|passcode|pin)\s*[:=]\s*\S+/i
+];
+
+/** A 13-19 digit run (spaces / dashes allowed) that passes the Luhn check: a card number. */
+function hasCardNumber(text) {
+  for (const m of text.matchAll(/\b\d(?:[ -]?\d){12,18}\b/g)) {
+    const d = m[0].replace(/\D/g, '');
+    let sum = 0;
+    for (let i = 0; i < d.length; i++) {
+      let n = Number(d[d.length - 1 - i]);
+      if (i % 2) { n *= 2; if (n > 9) n -= 9; }
+      sum += n;
+    }
+    if (sum % 10 === 0) return true;
+  }
+  return false;
+}
+
+/** True when the text holds something that must never be stored (keys, tokens, passwords, cards). */
+function looksSecret(text) {
+  const s = String(text || '');
+  return SECRET_PATTERNS.some(r => r.test(s)) || hasCardNumber(s);
+}
+
+/** CapsuleStore `reject` hook for memories. */
+function memoryReject(item) {
+  if (looksSecret(item.body)) return 'Looks like a secret: not saved';
+  if (item.body.length > MEMORY_MAX) return `Memory is too long (${MEMORY_MAX} characters max)`;
+  return null;
+}
+
+/** The memories list in a chrome.storage area. */
+const memoryStore = (area) => new CapsuleStore(area, { key: MEMORIES_KEY, noun: 'Memory', plural: 'Memories', reject: memoryReject });
+
+/**
+ * Learn: asks the current AI to list lasting facts about the user, one per line, between the markers.
+ * @param {string} [selection] Chat text the user selected: only that part is used
+ * @param {string[]} [keys] Keys already stored: the AI reuses one when a fact changed
+ */
+function buildMemoryPrompt(selection = '', keys = []) {
+  const focus = String(selection || '').trim().slice(0, CAPSULE_MAX_SELECTION);
+  const known = (keys || []).slice(0, PROMPT_KEYS_MAX);
+  return [
+    'From this conversation, list facts about me (the user) that are worth remembering in future chats with any AI.',
+    ...(focus ? ['', 'Only from this part of the conversation:', '"""', focus, '"""'] : []),
+    '',
+    'Rules:',
+    '- Only lasting facts: who I am, my preferences, my projects and their tech, how I want answers, my skills, decisions I made.',
+    '- Not: one-off task details, things only true today, facts about other people, passwords, keys or other secrets.',
+    '- One short sentence per fact, about me ("Prefers short answers", "Building ShopEasy with React").',
+    `- category is one of: ${MEMORY_CATEGORIES.join(', ')}.`,
+    '- key is category.topic in lowercase with dashes, e.g. preference.favorite-fruit. The same topic always gets the same key.',
+    ...(known.length ? [`- If a fact updates one of these existing keys, reuse that key: ${known.join(', ')}`] : []),
+    '- If there is nothing worth remembering, write only "- none".',
+    '- Reply with only one code block fenced with four backticks (````), in exactly this format:',
+    '',
+    '````',
+    MEMORY_MARKERS.start,
+    '- category | key | fact',
+    MEMORY_MARKERS.end,
+    '````'
+  ].join('\n');
+}
+
+/**
+ * Facts from a Learn reply's body ("- category | key | fact" lines). Unknown categories become 'other',
+ * bad keys null; secrets, empty and over-long facts are dropped; a repeated key or text keeps the first.
+ * @returns {Array<{ category: string, key: string|null, text: string }>}
+ */
+function parseMemories(body) {
+  const out = [];
+  for (const line of String(body || '').split('\n')) {
+    const m = line.match(/^\s*(?:[-*•]|\d+[.)])?\s*(.+?)\s*\|\s*(.*?)\s*\|\s*(.+?)\s*$/);
+    if (!m || m[1].toLowerCase() === 'category') continue; // Not a fact, or the format line echoed back
+    const category = MEMORY_CATEGORIES.includes(m[1].toLowerCase()) ? m[1].toLowerCase() : 'other';
+    const key = normalizeMemoryKey(m[2]);
+    const text = m[3].replace(/^["'`]+|["'`]+$/g, '').trim();
+    if (!text || text.length > MEMORY_MAX || looksSecret(text)) continue;
+    if (out.some(f => (key && f.key === key) || f.text.toLowerCase() === text.toLowerCase())) continue;
+    out.push({ category, key, text });
+  }
+  return out;
+}
+
+/** @returns {Promise<Array<{ id: string, category: string, key: string|null, text: string, source: string, at: number }>>} newest first */
+async function readInbox(area) {
+  const list = (await area.get(MEMORY_INBOX_KEY))?.[MEMORY_INBOX_KEY];
+  return Array.isArray(list) ? list : [];
+}
+
+/**
+ * Adds learned facts to the inbox, newest first. A waiting fact with the same key or text is replaced;
+ * at most 50 are kept. ponytail: read-modify-write of one list, like CapsuleStore.
+ * @returns {Promise<number>} facts added
+ */
+async function addToInbox(area, facts, source, now = Date.now()) {
+  const same = (a, b) => (a.key && a.key === b.key) || a.text.toLowerCase() === b.text.toLowerCase();
+  const fresh = (facts || []).map((f, i) => ({ id: globalThis.crypto?.randomUUID ? crypto.randomUUID() : `${now.toString(36)}-${++inboxSeq}-${i}`, category: f.category, key: f.key, text: f.text, source, at: now }));
+  return enqueueStoreWrite(area, MEMORY_INBOX_KEY, async () => {
+    const kept = (await readInbox(area)).filter(old => !fresh.some(f => same(old, f)));
+    await area.set({ [MEMORY_INBOX_KEY]: [...fresh, ...kept].slice(0, INBOX_MAX) });
+    return fresh.length;
+  });
+}
+
+/** @param {string[]} ids */
+async function removeFromInbox(area, ids) {
+  const drop = new Set(ids);
+  return enqueueStoreWrite(area, MEMORY_INBOX_KEY, async () => {
+    await area.set({ [MEMORY_INBOX_KEY]: (await readInbox(area)).filter(f => !drop.has(f.id)) });
+  });
+}
+
+/**
+ * Saves an inbox fact. A stored memory with the same key (or, without a key match, the same text) is replaced (same id; tags, project and pin
+ * kept), so a changed fact updates instead of piling up.
+ * @param {CapsuleStore} store memoryStore(area)
+ * @param {{ category: string, key: string|null, text: string, source?: string }} fact
+ */
+async function approveMemory(store, fact) {
+  const normText = fact.text.trim().toLowerCase();
+  let updated = false;
+  const memory = await store.save({
+    title: fact.text,
+    body: fact.text,
+    category: fact.category,
+    key: fact.key,
+    source: fact.source,
+    match: (m) => {
+      const hit = (fact.key && m.key === fact.key) || m.body.trim().toLowerCase() === normText;
+      if (hit) updated = true;
+      return hit;
+    }
+  });
+  return { memory, updated };
+}
+
+/** What Inject (and Insert / Copy on a memory) puts in the chat box. */
+function formatMemoriesForInsert(memories) {
+  return `About me (saved memory). Use it as background; do not repeat it back.\n${(memories || []).map(m => `- ${String(m.body).replace(/\s*\n\s*/g, ' ')}`).join('\n')}`;
+}
+
+
   // --- src/core/page-actions.js ---
   /**
  * Context Monitor - Page actions
@@ -5229,22 +5460,26 @@ function createPage(adapter, doc = globalThis.document) {
       return texts.map((t) => { try { return adapter.countTokens ? adapter.countTokens(t) : null; } catch (_) { return null; } });
     },
     async limitReached() { return Boolean(chatLimitReached(adapter.getLimits?.() || [])); },
-    /** Waits for a Capsule in a new reply (at most one read per 500 ms while it streams); reports it once. */
-    async watchCapsule(onFound) {
-      const ignoreBody = readLatestCapsule(doc, replySelector)?.body ?? null;
+    /**
+     * Waits for a Capsule in a new reply (at most one read per 500 ms while it streams); reports it once.
+     * @param {{ markers?: { start: string, end: string } }} [opts] Other START / END lines (Memory's Learn)
+     */
+    async watchCapsule(onFound, { markers } = {}) {
+      const ignoreBody = readLatestCapsule(doc, replySelector, null, markers)?.body ?? null;
       let timer = null;
       const observer = new MutationObserver(() => {
         if (timer) return;
         timer = setTimeout(() => {
           timer = null;
-          const capsule = readLatestCapsule(doc, replySelector, ignoreBody);
+          const capsule = readLatestCapsule(doc, replySelector, ignoreBody, markers);
           if (!capsule) return;
           stop();
           onFound(capsule);
         }, 500);
       });
       const stop = () => { clearTimeout(timer); observer.disconnect(); };
-      observer.observe(doc.body, { childList: true, subtree: true, characterData: true });
+      const target = doc.body || doc.documentElement;
+      if (target) observer.observe(target, { childList: true, subtree: true, characterData: true });
       return stop;
     }
   };
@@ -5290,12 +5525,14 @@ function servePanel({ runtime, page, getState, actions }) {
   let pending = null;
   let timer = null;
   const watchers = new Map(); // call id -> stop (the current port's only)
+  const stoppedEarly = new Set();
   // Everything below talks to one port at a time: the newest. Replies for an older port are dropped.
   const drop = (p) => {
     if (port !== p) return;
     port = null; pending = null; clearTimeout(timer); timer = null;
     for (const stop of watchers.values()) stop();
     watchers.clear();
+    stoppedEarly.clear();
   };
   const send = (p, m) => { if (port !== p) return; try { p.postMessage(m); } catch (_) { drop(p); } };
   const flush = () => {
@@ -5311,13 +5548,19 @@ function servePanel({ runtime, page, getState, actions }) {
     port = p;
     p.onDisconnect.addListener(() => drop(p));
     p.onMessage.addListener(async (m) => {
-      if (m?.type === 'STOP_WATCH') { watchers.get(m.id)?.(); watchers.delete(m.id); return; }
+      if (m?.type === 'STOP_WATCH') {
+        const stop = watchers.get(m.id);
+        if (stop) { stop(); watchers.delete(m.id); }
+        else stoppedEarly.add(m.id);
+        return;
+      }
       if (m?.type !== 'CALL') return;
       try {
         let value;
         if (m.name === 'watchCapsule') {
-          const stop = await page.watchCapsule((capsule) => send(p, { type: 'CAPSULE', id: m.id, capsule }));
-          if (port === p) watchers.set(m.id, stop); else stop(); // the panel left while it started
+          const stop = await page.watchCapsule((capsule) => send(p, { type: 'CAPSULE', id: m.id, capsule }), ...(m.args || []));
+          if (port === p && !stoppedEarly.delete(m.id)) watchers.set(m.id, stop);
+          else stop(); // the panel left or stopped the watch while it started
         } else if (PAGE_CALLS.includes(m.name)) value = await page[m.name](...(m.args || []));
         else if (ACTION_CALLS.includes(m.name)) value = await actions[m.name](...(m.args || []));
         else throw new Error(`Unknown call: ${m.name}`);
@@ -5357,10 +5600,10 @@ function connectPanel({ tabs, tabId, onState, onDisconnect = () => {} }) {
   const page = {
     get provider() { return provider; },
     ...Object.fromEntries(PAGE_CALLS.map(n => [n, (...args) => call(n, args)])),
-    async watchCapsule(onFound) {
+    async watchCapsule(onFound, opts) {
       const id = seq + 1; // call() takes this id
       capsuleCbs.set(id, onFound);
-      try { await call('watchCapsule'); } catch (e) { capsuleCbs.delete(id); throw e; }
+      try { await call('watchCapsule', opts ? [opts] : []); } catch (e) { capsuleCbs.delete(id); throw e; }
       return () => { capsuleCbs.delete(id); try { port.postMessage({ type: 'STOP_WATCH', id }); } catch (_) {} };
     }
   };
@@ -5417,6 +5660,8 @@ class AlertManager {
       this.chatState.set(chatId, state);
     }
 
+    let firedResult = null;
+
     // 1. Context alert check
     if (typeof contextPct === 'number' && Number.isFinite(contextPct)) {
       if (contextPct >= 80 && !state.contextAlerted) {
@@ -5426,7 +5671,7 @@ class AlertManager {
           ? `Context usage is est. ~${Math.round(contextPct)}%`
           : `Context usage reached ${Math.round(contextPct)}%`;
         this.toastFn(msg);
-        return { fired: true, type: 'context', message: msg };
+        firedResult = { fired: true, type: 'context', message: msg };
       } else if (contextPct < 70) {
         // Re-arm when dropping below 70%
         state.contextAlerted = false;
@@ -5442,14 +5687,14 @@ class AlertManager {
           ? `Session usage is est. ~${Math.round(sessionPct)}%`
           : `Session usage reached ${Math.round(sessionPct)}%`;
         this.toastFn(msg);
-        return { fired: true, type: 'session', message: msg };
+        if (!firedResult) firedResult = { fired: true, type: 'session', message: msg };
       } else if (sessionPct < 70) {
         // Re-arm when dropping below 70%
         state.sessionAlerted = false;
       }
     }
 
-    return { fired: false };
+    return firedResult || { fired: false };
   }
 }
 
@@ -5707,8 +5952,6 @@ function scrollToItem(element) {
  * - SVG sparkline path generator: draws gaps as broken segments, NEVER drops to zero.
  */
 
-const HISTORY_KEY_PREFIX = 'usage_history:';
-const SAMPLE_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const ROLLING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const DOWNSAMPLE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
 const GAP_THRESHOLD_MS = 15 * 60 * 1000; // 15 minutes = gap break
@@ -5764,7 +6007,8 @@ function downsampleHistory(points = [], now = Date.now()) {
   }
   downsampledOlder.sort((a, b) => a.t - b.t);
 
-  const merged = [...downsampledOlder, ...recentPoints];
+  const merged = [...downsampledOlder, ...recentPoints.map(p => ({ t: p.t, pct: p.pct }))];
+  merged.sort((a, b) => a.t - b.t);
 
   // Detect and tag gaps (>15m between adjacent points)
   for (let i = 1; i < merged.length; i++) {
@@ -5803,7 +6047,8 @@ function addSample(history = [], pct, now = Date.now()) {
 function generateSparklinePath(points = [], width = 120, height = 24) {
   if (!points || points.length === 0) return '';
   if (points.length === 1) {
-    const y = Math.round(height * (1 - points[0].pct / 100));
+    const clampedPct = Math.max(0, Math.min(100, points[0].pct));
+    const y = Math.round((height - (clampedPct / 100) * (height - 4) - 2) * 10) / 10;
     return `M 0 ${y} L ${width} ${y}`;
   }
 
@@ -5863,6 +6108,7 @@ class PreSendEstimator {
   }
 
   attach(inputElement) {
+    if (this._inputElement === inputElement) return;
     this.detach();
     if (!inputElement) return;
     this._inputElement = inputElement;
@@ -5994,14 +6240,17 @@ function buildCheckpointMarkdown(messages = [], options = {}) {
   const userMessages = (messages || []).filter(m => m && m.role === 'user' && typeof m.text === 'string' && m.text.trim().length > 0);
 
   // Take the last `range` messages (default 20)
-  const sliceStart = Math.max(0, userMessages.length - range);
+  const safeRange = Number.isFinite(range) && range > 0 ? Math.floor(range) : 20;
+  const sliceStart = Math.max(0, userMessages.length - safeRange);
   const selected = userMessages.slice(sliceStart);
 
   const dateStr = new Date(timestamp).toLocaleString();
   const prefix = meta.usageEstimated ? '~' : '';
   const suffix = meta.usageEstimated ? ' est.' : '';
   const pctStr = percentage !== null && percentage !== undefined ? `${prefix}${Math.round(percentage)}%${suffix}` : 'Unknown %';
-  const usedStr = usedTokens ? `${prefix}${Math.round(usedTokens).toLocaleString()} tokens${suffix}` : 'Unknown';
+  const usedStr = typeof usedTokens === 'number' && Number.isFinite(usedTokens)
+    ? `${prefix}${Math.round(usedTokens).toLocaleString()} tokens${suffix}`
+    : 'Unknown';
   const limitStr = contextLimit ? `${Math.round(contextLimit).toLocaleString()} tokens` : 'Unknown limit';
 
   let md = `# Checkpoint Export: ${title}\n`;
@@ -6014,7 +6263,7 @@ function buildCheckpointMarkdown(messages = [], options = {}) {
   md += `- **Source**: ${meta.sourceLabel}\n`;
   md += `- **Evidence**: ${meta.evidenceType}\n`;
   md += `- **Context Utilization**: ${usedStr} / ${limitStr} (${pctStr})\n`;
-  md += `- **Exported Messages**: ${selected.length} user message(s) (last ${Math.min(range, selected.length)})\n\n`;
+  md += `- **Exported Messages**: ${selected.length} user message(s) (last ${Math.min(safeRange, selected.length)})\n\n`;
   md += `---\n\n`;
 
   // Selected Messages
@@ -6667,26 +6916,6 @@ const RAIL_STYLES = `
     --ext-rail-shadow: 0 4px 14px rgba(20, 20, 19, 0.10);
   }
 
-  .ext-rail-overflow {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 4px;
-    padding-right: 6px;
-    height: 8px;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .ext-rail-overflow.ext-rail-visible {
-    opacity: 1;
-  }
-  .ext-rail-overflow-dot {
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background: var(--ext-rail-dot);
-  }
-
   .ext-rail-list {
     list-style: none;
     display: flex;
@@ -6843,7 +7072,6 @@ const RAIL_STYLES = `
   }
 
   /* Narrow viewport collapse (< 900px): dots only, no labels */
-  .ext-rail-root.ext-rail-narrow .ext-rail-label,
   .ext-rail-root.ext-rail-narrow .ext-rail-num,
   .ext-rail-root.ext-rail-narrow .ext-rail-status {
     display: none;
@@ -6859,9 +7087,6 @@ const RAIL_STYLES = `
   .ext-rail-root.ext-rail-narrow .ext-rail-btn.ext-rail-active .ext-rail-bar {
     width: 10px;
     height: 10px;
-  }
-  .ext-rail-root.ext-rail-narrow .ext-rail-overflow {
-    padding-left: 2px;
   }
 `;
 
@@ -6921,7 +7146,6 @@ class ClaudeNavRail {
     this._observer = null;
     this._themeObserver = null;
     this._intersectionObserver = null;
-    this._visibleSet = new Set();
 
     this._onScroll = this._onScroll.bind(this);
     this._onResize = this._onResize.bind(this);
@@ -6995,9 +7219,13 @@ class ClaudeNavRail {
     clearTimeout(this._pressTimer);
     clearTimeout(this._mutationTimer);
     clearTimeout(this._highlightTimer);
-    if (this._scrollRaf && this.win?.cancelAnimationFrame) {
-      this.win.cancelAnimationFrame(this._scrollRaf);
+    if (this._scrollRaf) {
+      if (this._scrollRafIsTimeout) clearTimeout(this._scrollRaf);
+      else this.win?.cancelAnimationFrame?.(this._scrollRaf);
+      this._scrollRaf = null;
     }
+    this._mql?.removeEventListener?.('change', this._onThemeChange);
+    this._mql = null;
     this._observer?.disconnect();
     this._themeObserver?.disconnect();
     this._intersectionObserver?.disconnect();
@@ -7021,7 +7249,8 @@ class ClaudeNavRail {
     if (this.win) {
       this.win.addEventListener('scroll', this._onScroll, { passive: true, capture: true });
       this.win.addEventListener('resize', this._onResize, { passive: true });
-      this.win.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', this._onThemeChange);
+      this._mql = this.win.matchMedia?.('(prefers-color-scheme: dark)') || null;
+      this._mql?.addEventListener?.('change', this._onThemeChange);
     }
     this.doc?.addEventListener('pointerdown', this._onOutsidePointer, true);
     this.doc?.addEventListener('pointermove', this._onPointerMove, true);
@@ -7053,11 +7282,7 @@ class ClaudeNavRail {
 
     if (typeof IntersectionObserver !== 'undefined') {
       this._intersectionObserver = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (entry.isIntersecting) this._visibleSet.add(entry.target);
-            else this._visibleSet.delete(entry.target);
-          }
+        () => {
           this._scheduleScrollUpdate();
         },
         { threshold: [0, 0.25] }
@@ -7156,7 +7381,13 @@ class ClaudeNavRail {
    * @param {Array<{ id?: string, text?: string }>} apiMessages
    */
   setAuthoritativeMessages(apiMessages) {
-    this._apiMessages = Array.isArray(apiMessages) && apiMessages.length > 0 ? apiMessages : null;
+    const next = Array.isArray(apiMessages) && apiMessages.length > 0 ? apiMessages : null;
+    const sig = next
+      ? `${next.length}|${next[0]?.id || ''}|${next[next.length - 1]?.id || ''}|${(next[next.length - 1]?.text || '').length}`
+      : '';
+    this._apiMessages = next;
+    if (sig === this._lastApiSig && (this.messages.length > 0 || !sig)) return;
+    this._lastApiSig = sig;
     this.refresh();
   }
 
@@ -7241,7 +7472,6 @@ class ClaudeNavRail {
 
     if (this._intersectionObserver) {
       this._intersectionObserver.disconnect();
-      this._visibleSet.clear();
       for (const msg of this.messages) {
         if (msg.element) this._intersectionObserver.observe(msg.element);
       }
@@ -7258,7 +7488,9 @@ class ClaudeNavRail {
 
   _scheduleScrollUpdate() {
     if (this._scrollRaf || this.messages.length === 0) return;
-    const raf = this.win?.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+    const hasRaf = typeof this.win?.requestAnimationFrame === 'function';
+    this._scrollRafIsTimeout = !hasRaf;
+    const raf = hasRaf ? this.win.requestAnimationFrame.bind(this.win) : ((fn) => setTimeout(fn, 16));
     this._scrollRaf = raf(() => {
       this._scrollRaf = null;
       const changed = this._updateActiveFromScroll();
@@ -7279,7 +7511,6 @@ class ClaudeNavRail {
     const dir = e.deltaY > 0 ? 1 : -1;
     const next = Math.max(0, Math.min(this.messages.length - 1, this.activeIndex + dir));
     if (next !== this.activeIndex) {
-      this._lastNavDir = dir;
       this.activeIndex = next;
       this.activeId = this.messages[next].id;
       this._render();
@@ -8084,159 +8315,6 @@ class ClaudeMessageParser {
 }
 
 
-  // --- src/providers/claude/claude-adapter.js ---
-  /**
- * Claude Platform Adapter (Phase 1)
- *
- * Implements the unified platform adapter interface for claude.ai:
- * - getMessages()
- * - getUsage()
- * - getTheme()
- * - observe(callback)
- *
- * All Claude selectors live in claude-user-detector.js / providers.js.
- * Never invents numbers when data is unavailable (returns null).
- */
-
-
-
-class ClaudeAdapter {
-  constructor(options = {}) {
-    this.doc = options.document || (typeof document !== 'undefined' ? document : null);
-    this.win = options.window || (typeof window !== 'undefined' ? window : null);
-    this._getViewState = options.getViewState || (() => null);
-  }
-
-  /**
-   * Returns user messages in order with stable id, 1-based index, preview, and timestamp.
-   * @returns {{ ok: boolean, messages: Array<Object>, error?: string }}
-   */
-  getMessages() {
-    try {
-      const res = detectClaudeUserMessages(this.doc);
-      if (!res.ok) return { ok: false, messages: [], error: res.error };
-      return {
-        ok: true,
-        messages: res.messages.map((m, i) => ({
-          id: m.keyHint || `claude-user-${i + 1}`,
-          index: i + 1,
-          preview: m.label,
-          preview40: m.preview40,
-          timestamp: m.timestamp || null,
-          element: m.element
-        }))
-      };
-    } catch (err) {
-      return { ok: false, messages: [], error: err?.message || 'Adapter error' };
-    }
-  }
-
-  /**
-   * Returns session/weekly limits and context breakdown (You, Claude & tools, System & memory)
-   * with raw token counts, or null for any value the platform does not expose.
-   */
-  getUsage() {
-    try {
-      const vm = this._getViewState();
-      if (!vm) {
-        return { ok: false, session: null, weekly: null, breakdown: null, contextLimit: null, usedTokens: null };
-      }
-
-      const limits = Array.isArray(vm.limits) ? vm.limits : [];
-      const findLimit = (pred) => limits.find(pred) || null;
-      const sessionRaw = findLimit((l) => l.id === '5h' || l.key === '5h' || l.key === 'session' || /5h|session/i.test(l.label || ''));
-      const weeklyRaw = findLimit((l) => l.key === 'weekly' || /weekly|7d/i.test(l.label || ''));
-
-      const normLimit = (l) => (l && typeof l.percent === 'number' && Number.isFinite(l.percent))
-        ? { percent: Math.round(l.percent), resetsAt: l.resetsAt || null, raw: l }
-        : null;
-
-      const stats = vm.stats || null;
-      const breakdown = stats ? {
-        you: typeof stats.user === 'number' ? stats.user : null,
-        assistant: typeof stats.assistant === 'number' ? stats.assistant : null,
-        system: typeof stats.hidden === 'number' ? stats.hidden : null
-      } : null;
-
-      return {
-        ok: true,
-        session: normLimit(sessionRaw),
-        weekly: normLimit(weeklyRaw),
-        breakdown,
-        usedTokens: typeof vm.usedTokens === 'number' ? vm.usedTokens : null,
-        contextLimit: typeof vm.contextLimit === 'number' ? vm.contextLimit : null,
-        updatedAt: Date.now()
-      };
-    } catch (_) {
-      return { ok: false, session: null, weekly: null, breakdown: null, contextLimit: null, usedTokens: null };
-    }
-  }
-
-  /**
-   * Reads Claude's current light or dark mode from the page, falling back to prefers-color-scheme.
-   * @returns {'light'|'dark'}
-   */
-  getTheme() {
-    const docEl = this.doc?.documentElement;
-    const body = this.doc?.body;
-    if (docEl?.classList?.contains('dark') || body?.classList?.contains('dark')) return 'dark';
-    if (docEl?.classList?.contains('light') || body?.classList?.contains('light')) return 'light';
-
-    const attr = docEl?.getAttribute?.('data-theme') ||
-                 body?.getAttribute?.('data-theme') ||
-                 docEl?.getAttribute?.('data-mode') ||
-                 body?.getAttribute?.('data-mode');
-    if (attr === 'dark' || attr === 'light') return attr;
-
-    if (this.win?.getComputedStyle && body) {
-      try {
-        const bg = this.win.getComputedStyle(body)?.backgroundColor;
-        const m = String(bg || '').match(/\d+/g);
-        if (m && m.length >= 3) {
-          const lum = (0.299 * Number(m[0]) + 0.587 * Number(m[1]) + 0.114 * Number(m[2])) / 255;
-          const alpha = m.length >= 4 ? Number(m[3]) : 1;
-          if (alpha > 0.1) {
-            if (lum < 0.48) return 'dark';
-            if (lum > 0.52) return 'light';
-          }
-        }
-      } catch (_) {}
-    }
-
-    return this.win?.matchMedia?.('(prefers-color-scheme: dark)')?.matches ? 'dark' : 'light';
-  }
-
-  /**
-   * Debounced MutationObserver reporting conversation/theme changes.
-   * @param {() => void} callback
-   * @param {number} [debounceMs=250]
-   * @returns {{ disconnect: () => void }}
-   */
-  observe(callback, debounceMs = 250) {
-    if (typeof MutationObserver === 'undefined' || !this.doc) {
-      return { disconnect: () => {} };
-    }
-    let timer = null;
-    const obs = new MutationObserver(() => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        try { callback(); } catch (_) {}
-      }, debounceMs);
-    });
-    const target = this.doc.body || this.doc.documentElement;
-    if (target) {
-      obs.observe(target, { childList: true, subtree: true });
-    }
-    return {
-      disconnect: () => {
-        clearTimeout(timer);
-        obs.disconnect();
-      }
-    };
-  }
-}
-
-
   // --- src/ui/shared/formatters.js ---
   /**
  * Context Monitor - Pure UI Formatters & Thresholds
@@ -8480,27 +8558,6 @@ function usageState(percent) {
   if (percent < 60) return 'green';
   if (percent <= 85) return 'amber';
   return 'red';
-}
-
-/**
- * Formats a reset timestamp in plain clock format ("resets 2:30 PM" or "resets Wed 9:30 AM").
- * Returns null if missing or invalid.
- * @param {string|number|null|undefined} resetsAt
- * @param {number} [now=Date.now()]
- * @returns {string|null}
- */
-function formatClockReset(resetsAt, now = Date.now()) {
-  if (!resetsAt) return null;
-  const ts = typeof resetsAt === 'number' ? resetsAt : Date.parse(resetsAt);
-  if (!Number.isFinite(ts)) return null;
-  const d = new Date(ts);
-  const nowDate = new Date(now);
-  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-  if (d.toDateString() === nowDate.toDateString()) {
-    return `resets ${timeStr}`;
-  }
-  const dayStr = d.toLocaleDateString([], { weekday: 'short' });
-  return `resets ${dayStr} ${timeStr}`;
 }
 
 
@@ -8967,6 +9024,7 @@ const STYLES = `
     background: var(--bg); border-bottom: 1px solid var(--border);
     display: flex; align-items: center;
   }
+  .panelpage > .tabs.sub { padding: 4px var(--sp-pad) 0; }
   .panelpage > .tabs .tab {
     padding: 6px 10px 8px; border-radius: 6px 6px 0 0;
     font-size: var(--sp-fs-body); font-weight: 600; color: var(--muted);
@@ -8991,8 +9049,8 @@ const STYLES = `
 
   /* Glance Strip & Detail Drawer */
   .glance-container {
-    display: flex; flex-direction: column; width: 100%; max-width: 768px;
-    margin: 0 auto; box-sizing: border-box; position: sticky; bottom: 0; z-index: 25;
+    display: flex; flex-direction: column; width: 100%; max-width: 100%;
+    margin: 0; box-sizing: border-box; position: relative; z-index: 25;
   }
 
   .detail-drawer {
@@ -9056,13 +9114,14 @@ const STYLES = `
   .strip-claude .ctx-msgs { font-size: 10.5px; color: var(--text); font-weight: 500; }
   .strip-claude .ctx-pct { font-size: 11px; font-weight: 600; color: var(--text); }
 
-  /* Strip Box (Usage Panel) - Matches main chat page background cleanly with no gap */
+  /* Strip Box (Usage Panel) - Visually transparent, flush with composer, no borders or shadows */
   .strip-box {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between;
-    width: 100%; min-height: 30px; padding: 4px 12px;
-    background: var(--acm-composer-bg, transparent);
+    width: 100%; min-height: 24px; padding: 2px 8px;
+    background: transparent;
     border: none;
-    border-radius: 10px;
+    border-radius: 0;
+    box-shadow: none;
     user-select: none; box-sizing: border-box; color: var(--acm-composer-text, var(--text));
     gap: 10px; position: relative; z-index: 30;
   }
@@ -9838,9 +9897,9 @@ class StripComponent {
     this.drawerOpen = false;
     this.devOpen = false;
     this._data = null;
-    this._hoverTimer = null;
     this._ctxHoverTimer = null;
     this._ctxPinned = false;
+    this._countdownTarget = null;
     this._expandedCategories = new Set();
     this._limitLeaveTimer = null;
     this._ringLimit = null;
@@ -9976,9 +10035,6 @@ class StripComponent {
     // 3. Weekly Usage wrapper
     this.weeklyWrap = h('div', 'strip-weekly-wrap hide', this.stripLeft);
 
-    // Divider between top row and bottom row (kept hidden for compatibility)
-    this.stripDivider = h('div', 'strip-divider hide', this.strip);
-
     // ChatGPT Usage button & popover
     this.limitBtn = h('button', 'acm-limit-btn hide', this.stripLeft, 'Usage');
     this.limitBtn.type = 'button';
@@ -10036,10 +10092,6 @@ class StripComponent {
 
     this.ringBtn.appendChild(this.svg);
 
-    // Hidden center wrap (kept for backwards compatibility if referenced)
-    this.ringCenterWrap = h('div', 'ctx-ring-center-wrap hide', this.ctxRingWrap);
-    this.ringCenterText = h('span', 'ctx-ring-center-text', this.ringCenterWrap, '—');
-
     // Percentage directly beside the circle
     this.ctxVal = h('span', 'ctx-pct', this.ctxRingWrap, '—');
 
@@ -10054,9 +10106,7 @@ class StripComponent {
     this.menuEl.setAttribute('role', 'menu');
     const menuItems = [
       { label: '↻ Refresh', action: () => this.callbacks.onRefresh?.() },
-      { label: '↗ Export chat', action: () => this.callbacks.onExportClick?.() },
-      { sep: true },
-      { label: 'Hide strip', destructive: true, action: () => this.callbacks.onHideStrip?.() }
+      { label: '↗ Export chat', action: () => this.callbacks.onExportClick?.() }
     ];
     for (const item of menuItems) {
       if (item.sep) {
@@ -10134,7 +10184,6 @@ class StripComponent {
 
     // Wire up CLICK interaction on ChatGPT Usage button
     const openLimitBox = () => {
-      clearTimeout(this._limitHoverTimer);
       this._renderLimitBox();
       this._positionPopover(this.limitBox, this.limitBtn);
       show(this.limitBox, true);
@@ -10211,13 +10260,6 @@ class StripComponent {
     if (notify && this.callbacks.onToggleDrawer) {
       this.callbacks.onToggleDrawer(open);
     }
-  }
-
-  _closeAllPopovers() {
-    show(this.ctxPopover, false);
-    show(this.limitBox, false);
-    if (this.ringBtn) this.ringBtn.setAttribute('aria-expanded', 'false');
-    if (this.limitBtn) this.limitBtn.setAttribute('aria-expanded', 'false');
   }
 
   /**
@@ -10573,12 +10615,16 @@ class StripComponent {
     // Display left container (Usage button on ChatGPT, or Session/Weekly bars on Claude/Gemini)
     show(this.usageRowsWrap, !isChatGPT && hasSessionInLeft);
     show(this.stripTop, (isChatGPT && !isFreshChat) || hasSessionInLeft);
-    show(this.stripDivider, !isChatGPT && visibleRows.length > 0);
 
     if (primaryResetTs && primaryResetEl && data.features?.countdown !== false) {
       this._activeResetEl = primaryResetEl;
-      this._countdown.start(primaryResetTs);
+      if (this._countdownTarget !== primaryResetTs) {
+        this._countdownTarget = primaryResetTs;
+        this._countdown.start(primaryResetTs);
+      }
     } else {
+      this._countdownTarget = null;
+      this._activeResetEl = null;
       this._countdown.stop();
     }
 
@@ -10874,7 +10920,7 @@ class StripComponent {
   }
 
   _onCountdownTick(text) {
-    if (!text) return;
+    if (!text || typeof document === 'undefined') return;
     if (this._activeResetEl) {
       this._renderResetText(this._activeResetEl, text, this._data?.provider === 'Claude');
     }
@@ -10964,7 +11010,6 @@ class ExportDialog {
     this.selectedFormat = ['markdown', 'pdf', 'excel'].includes(defaultFormat) ? defaultFormat : 'markdown';
     this.onClose = onClose;
     this.container = null;
-    this.overlay = null;
 
     // If default was excel but no tables, fallback to markdown
     if (this.selectedFormat === 'excel' && this.tables.length === 0) {
@@ -11169,18 +11214,7 @@ class ExportDialog {
       downloadFile(md, `${slug}.md`, 'text/markdown;charset=utf-8');
     } else if (this.selectedFormat === 'pdf') {
       const html = toPrintHtml(this.data);
-      if (this.data?.provider === 'Claude') {
-        this._openClaudePrintTab(html, slug);
-      } else {
-        const win = window.open('', '_blank');
-        if (win) {
-          win.document.open();
-          win.document.write(html);
-          win.document.close();
-        } else {
-          downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
-        }
-      }
+      this._openPrintTab(html, slug);
     } else if (this.selectedFormat === 'excel') {
       const xlsx = toExcel(this.data, this.tables);
       downloadFile(xlsx, `${slug}.xlsx`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -11189,7 +11223,7 @@ class ExportDialog {
     this.close();
   }
 
-  _openClaudePrintTab(html, slug) {
+  _openPrintTab(html, slug) {
     const fallback = (reason) => {
       console.warn(`[AI Context Monitor] Print tab unavailable (${reason}); downloading HTML fallback.`);
       downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
@@ -11197,19 +11231,27 @@ class ExportDialog {
     const send = typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function'
       ? chrome.runtime.sendMessage.bind(chrome.runtime)
       : null;
-    if (!send) {
-      fallback('runtime unavailable');
+    if (send) {
+      try {
+        send({ type: 'OPEN_EXPORT_TAB', payload: { html } }, (res) => {
+          const lastErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
+          if (lastErr || !res?.success) {
+            fallback(lastErr?.message || res?.error || 'tab open failed');
+          }
+        });
+      } catch (err) {
+        fallback(err?.message || 'sendMessage threw');
+      }
       return;
     }
-    try {
-      send({ type: 'OPEN_EXPORT_TAB', payload: { html } }, (res) => {
-        const lastErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
-        if (lastErr || !res?.success) {
-          fallback(lastErr?.message || res?.error || 'tab open failed');
-        }
-      });
-    } catch (err) {
-      fallback(err?.message || 'sendMessage threw');
+    const win = window.open('', '_blank', 'noopener,noreferrer');
+    if (win) {
+      win.document.open();
+      win.document.write(html);
+      win.document.close();
+      win.document.querySelector?.('.print-button')?.addEventListener?.('click', () => win.print?.());
+    } else {
+      fallback('popup blocked');
     }
   }
 
@@ -11668,7 +11710,7 @@ function claudeAdapter(viewState = {}, _settings = {}) {
       };
     } else {
       context = {
-        used: 0,
+        used: undefined,
         limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : undefined,
         source: 'estimated'
       };
@@ -11683,6 +11725,7 @@ function claudeAdapter(viewState = {}, _settings = {}) {
       context,
       msgsLeft,
       provider: 'Claude',
+      usageEvidenceType: viewState.usageEvidenceType,
       breakdown: {
         user: viewState.stats?.user,
         assistant: viewState.stats?.assistant,
@@ -11760,7 +11803,7 @@ function geminiAdapter(viewState = {}, _settings = {}) {
       };
     } else {
       context = {
-        used: 0,
+        used: undefined,
         limit: (typeof viewState.contextLimit === 'number' && Number.isFinite(viewState.contextLimit)) ? viewState.contextLimit : undefined,
         source: 'estimated'
       };
@@ -11772,6 +11815,7 @@ function geminiAdapter(viewState = {}, _settings = {}) {
       msgsLeft: undefined, // Gemini shows NO message count!
       rightNote,
       provider: 'Gemini',
+      usageEvidenceType: viewState.usageEvidenceType,
       breakdown: {
         user: viewState.stats?.user,
         assistant: viewState.stats?.assistant,
@@ -11836,7 +11880,7 @@ function chatgptAdapter(viewState = {}, settings = {}) {
     // Use model contextWindow from widget state if available.
     const usedTokens = (typeof viewState.usedTokens === 'number' && Number.isFinite(viewState.usedTokens))
       ? viewState.usedTokens
-      : 0;
+      : undefined;
 
     const contextLimit = viewState.contextLimit && Number.isFinite(viewState.contextLimit) && viewState.contextLimit > 0
       ? viewState.contextLimit
@@ -11876,6 +11920,7 @@ function chatgptAdapter(viewState = {}, settings = {}) {
       msgsLeft: undefined,
       rightNote: null,
       provider: 'ChatGPT',
+      usageEvidenceType: viewState.usageEvidenceType,
       breakdown: {
         user: viewState.stats?.user,
         assistant: viewState.stats?.assistant,
@@ -11934,19 +11979,11 @@ function getAdapterForProvider(providerName) {
 
 
 
-
-const MARGIN = 8; // Viewport clamp
-const TOP_SAFE = 72; // Snap top: below the sites' top bars (Share, account buttons)
-const SNAP_Y = 48; // Snap to a top/bottom corner when released this close
-const DRAG_THRESHOLD = 4; // Pointer movement that turns a press into a drag
 const DEFAULT_POS = { context: { side: 'right', dx: 16, yFromBottom: 96 }, capsule: { side: 'right', dx: 16, yFromBottom: 52 } };
-const CAPSULE_LABEL = '💊 Capsule';
 const WIDGET_CSS = `
   .root.w { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
   .root.w.left { align-items: flex-start; }
   .root.w.top { flex-direction: column-reverse; }
-  .pill.dragging { cursor: grabbing; }
-  .pill.good .num { color: var(--good); } .pill.warn .num { color: var(--warn-text); } .pill.bad .num { color: var(--danger); }
   .root.w .toast { position: static; transform: none; max-width: 240px; opacity: 1; }
 `;
 
@@ -11961,88 +11998,6 @@ function widgetPositions(stored) {
   if (validPos(p)) return { pos: { context: { side: p.side, dx: p.dx, y: p.y }, capsule: { ...DEFAULT_POS.capsule } }, migrated: true };
   const pick = (key) => (validPos(p?.[key]) ? p[key] : { ...DEFAULT_POS[key] });
   return { pos: { context: pick('context'), capsule: pick('capsule') }, migrated: false };
-}
-
-/**
- * Free drag for the Capsule pill: pointer events, translate3d, clamped to the viewport.
- */
-function makeDraggable(host, handle, getPos, onMoved) {
-  let drag = null;
-  let raf = null;
-  let placeRaf = null;
-  let justDragged = false;
-  const size = () => ({ w: host.offsetWidth || 120, h: host.offsetHeight || 32 });
-  const xy = () => {
-    const p = getPos();
-    const { w, h: ht } = size();
-    return { x: p.side === 'left' ? p.dx : innerWidth - w - p.dx, y: Number.isFinite(p.y) ? p.y : innerHeight - ht - p.yFromBottom };
-  };
-  const apply = (x, y) => {
-    const { w, h: ht } = size();
-    const cx = Math.round(Math.max(MARGIN, Math.min(x, innerWidth - w - MARGIN)));
-    const cy = Math.round(Math.max(MARGIN, Math.min(y, innerHeight - ht - MARGIN)));
-    const t = `translate3d(${cx}px, ${cy}px, 0)`;
-    if (host.style.transform !== t) host.style.transform = t;
-  };
-  const placeNow = () => { placeRaf = null; if (!drag?.moved) { const { x, y } = xy(); apply(x, y); } };
-  const place = () => { if (typeof requestAnimationFrame !== 'function') placeNow(); else placeRaf ??= requestAnimationFrame(placeNow); };
-  const settle = (x, y, snap, animate) => {
-    const { w, h: ht } = size();
-    const vw = innerWidth;
-    const vh = innerHeight;
-    const side = x + w / 2 < vw / 2 ? 'left' : 'right';
-    let dx = side === 'left' ? x : vw - w - x;
-    if (snap) {
-      dx = 16;
-      if (Math.abs(y - TOP_SAFE) < SNAP_Y) y = TOP_SAFE;
-      else if (Math.abs(vh - ht - MARGIN - y) < SNAP_Y) y = vh - ht - MARGIN;
-    }
-    dx = Math.max(MARGIN, Math.min(dx, vw - w - MARGIN));
-    y = Math.max(MARGIN, Math.min(y, vh - ht - MARGIN));
-    onMoved(y + ht / 2 > vh / 2 ? { side, dx, yFromBottom: vh - ht - y } : { side, dx, y });
-    if (animate && !reducedMotion()) {
-      host.style.transition = 'transform .15s ease';
-      setTimeout(() => { host.style.transition = ''; }, 170);
-    }
-    place();
-  };
-  handle.addEventListener('pointerdown', (e) => {
-    justDragged = false;
-    if (e.button !== 0) return;
-    const { x, y } = xy();
-    drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x0: x, y0: y, x, y, moved: false };
-    try { handle.setPointerCapture(e.pointerId); } catch (_) {}
-  });
-  handle.addEventListener('pointermove', (e) => {
-    const d = drag;
-    if (!d || e.pointerId !== d.id) return;
-    const dx = e.clientX - d.sx;
-    const dy = e.clientY - d.sy;
-    if (!d.moved) {
-      if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
-      d.moved = true;
-      handle.classList.add('dragging');
-      document.documentElement.style.userSelect = 'none';
-    }
-    e.preventDefault();
-    d.x = d.x0 + dx;
-    d.y = d.y0 + dy;
-    if (!raf) raf = requestAnimationFrame(() => { raf = null; apply(d.x, d.y); });
-  });
-  const end = (e) => {
-    const d = drag;
-    if (!d || e.pointerId !== d.id) return;
-    try { handle.releasePointerCapture(d.id); } catch (_) {}
-    drag = null;
-    if (!d.moved) return;
-    justDragged = true;
-    handle.classList.remove('dragging');
-    document.documentElement.style.userSelect = '';
-    settle(d.x, d.y, !e.altKey && e.type !== 'pointercancel', true);
-  };
-  handle.addEventListener('pointerup', end);
-  handle.addEventListener('pointercancel', end);
-  return { place, wasDragged: () => { const was = justDragged; justDragged = false; return was; } };
 }
 
 class Widgets {
@@ -12064,14 +12019,10 @@ class Widgets {
     this.pos = widgetPositions(null).pos;
     this.vm = null;
     this.glance = null;
-    this.cap = null;
     this.loaded = false;
-    this.hidden = false;
     this._routeVisible = true;
     this.drawerOpen = false; // Collapsed on first load
     this.devOpen = false;
-    this.run = null;
-    this._alerted = new Map();
     this.alertManager = new AlertManager({
       toastFn: (msg) => this.stripComponent?.showToast(msg, 4000)
     });
@@ -12090,22 +12041,15 @@ class Widgets {
 
   mount() {
     if (this.glance || typeof document === 'undefined') return;
-    // Remove any leftover floating context host or capsule host
+    // Remove any leftover legacy floating host or capsule host
     document.getElementById('chatgpt-context-monitor-host')?.remove();
     document.getElementById('chatgpt-context-monitor-capsule')?.remove();
-    this.cap = null; // Capsules parked per user instructions: no floating pill
 
     this._buildGlance();
     this._ensureGlanceMounted();
 
     window.addEventListener('resize', () => this._render());
     window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => this._render());
-    window.addEventListener('keydown', (e) => {
-      if (!this.glance || !e.altKey || e.ctrlKey || e.metaKey || e.code !== 'KeyT') return;
-      e.preventDefault();
-      this.hidden = !this.hidden;
-      this._render();
-    }, true);
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local' || !changes[SETTINGS_KEY] || !this.glance) return;
@@ -12146,35 +12090,11 @@ class Widgets {
     this._load().finally(() => { this.loaded = true; this._paintBadges(); this._render(); });
   }
 
-  _host(id, key) {
-    document.getElementById(id)?.remove();
-    const host = document.createElement('div');
-    host.id = id;
-    host.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483000;contain:layout style;will-change:transform;display:none;';
-    const shadow = host.attachShadow({ mode: 'open' });
-    h('style', null, shadow, STYLES + WIDGET_CSS);
-    const root = h('div', 'root w', shadow);
-    const pill = h('button', 'pill', root);
-    pill.type = 'button';
-    const drag = makeDraggable(host, pill, () => this.pos[key], (pos) => { this.pos[key] = pos; this._savePos(); this._render(); });
-    (document.body || document.documentElement).appendChild(host);
-    return { host, root, pill, drag, key };
-  }
-
-  _buildCapsule() {
-    if (!this.cap) return;
-    const { pill } = this.cap;
-    pill.title = 'Save this chat as a Capsule (method in Settings); click again to cancel. Drag to move.';
-    this.cap.label = h('span', null, pill, CAPSULE_LABEL);
-    this.cap.label.setAttribute('aria-live', 'polite');
-    pill.addEventListener('click', () => { if (!this.cap.drag.wasDragged()) this._capsuleClick(); });
-  }
-
   _buildGlance() {
     document.getElementById('chatgpt-context-monitor-glance')?.remove();
     const host = document.createElement('div');
     host.id = 'chatgpt-context-monitor-glance';
-    host.style.cssText = 'display:flex;flex-direction:column;align-items:stretch;width:100%;position:relative;z-index:30;margin:0 0 -6px;contain:layout style;';
+    host.style.cssText = 'display:flex;flex-direction:column;align-items:stretch;width:100%;position:relative;z-index:30;margin:0;contain:layout style;';
     const shadow = host.attachShadow({ mode: 'open' });
     h('style', null, shadow, STYLES + WIDGET_CSS);
 
@@ -12198,12 +12118,6 @@ class Widgets {
       },
       onRefresh: () => {
         if (this.adapter.onRefresh) this.adapter.onRefresh();
-      },
-      onHideStrip: () => {
-        this.settings.widgets.context.enabled = false;
-        this._render();
-        const st = this._storage();
-        if (st) writeSettings(st, { widgets: { context: { enabled: false } } }).catch(() => {});
       }
     });
 
@@ -12326,7 +12240,8 @@ class Widgets {
 
     let anchor;
     if (this.adapter.provider === 'Gemini') {
-      anchor = input.closest('input-area-v2, .input-area-v2, .input-area-container, .input-area, [class*="input-area"], [class*="chat-input"], chat-window-input, chat-window') ||
+      anchor = input.closest('input-area-v2, .input-area-v2') ||
+               input.closest('.input-area-container, .input-area, [class*="input-area"], [class*="chat-input"], chat-window-input, chat-window') ||
                input.closest('form, fieldset') ||
                input.parentElement;
     } else if (this.adapter.provider === 'ChatGPT') {
@@ -12341,9 +12256,11 @@ class Widgets {
     }
 
     // Step up to ensure anchor is the outermost chat pill/box container
-    // rather than an inner element inside the pill card
+    // rather than an inner element inside the pill card (skip for Gemini input-area-v2 so it stays inside is-zero-state)
     try {
-      while (anchor && anchor.parentElement &&
+      const geminiBox = this.adapter.provider === 'Gemini' &&
+        (anchor?.tagName === 'INPUT-AREA-V2' || String(anchor?.className || '').includes('input-area-v2'));
+      while (!geminiBox && anchor && anchor.parentElement &&
              anchor.parentElement !== doc.body &&
              anchor.parentElement !== doc.documentElement &&
              !anchor.parentElement.matches?.('main, [role="main"], #chat-history, .conversation-container, .chat-history')) {
@@ -12375,7 +12292,14 @@ class Widgets {
   _ensureGlanceMounted() {
     if (!this.glance || typeof document === 'undefined') return;
     const now = Date.now();
-    if (this.glance.host.isConnected && this.glance.host.parentElement && (now - (this._lastMountCheckAt || 0) < 1000)) {
+    let hostHidden = false;
+    try {
+      if (this.glance.host.isConnected && typeof this.glance.host.getBoundingClientRect === 'function') {
+        const hr = this.glance.host.getBoundingClientRect();
+        if (hr && hr.width === 0 && hr.height === 0) hostHidden = true;
+      }
+    } catch (_) {}
+    if (!hostHidden && this.glance.host.isConnected && this.glance.host.parentElement && (now - (this._lastMountCheckAt || 0) < 1000)) {
       return;
     }
     this._lastMountCheckAt = now;
@@ -12389,9 +12313,13 @@ class Widgets {
     // If anchor sits inside a horizontal flex row, step up so the strip stacks vertically above it
     try {
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-        while (anchor.parentElement && anchor.parentElement !== document.body &&
-               /^row/.test(window.getComputedStyle(anchor.parentElement)?.flexDirection || '')) {
-          anchor = anchor.parentElement;
+        while (anchor.parentElement && anchor.parentElement !== document.body) {
+          const pCs = window.getComputedStyle(anchor.parentElement);
+          if ((pCs?.display === 'flex' || pCs?.display === 'inline-flex') && /^row/.test(pCs?.flexDirection || '')) {
+            anchor = anchor.parentElement;
+          } else {
+            break;
+          }
         }
       }
     } catch (_) {}
@@ -12400,30 +12328,54 @@ class Widgets {
     let isColReverse = false;
     try {
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-        isColReverse = window.getComputedStyle(anchor.parentElement)?.flexDirection === 'column-reverse';
+        const pCs = window.getComputedStyle(anchor.parentElement);
+        isColReverse = (pCs?.display === 'flex' || pCs?.display === 'inline-flex') && pCs?.flexDirection === 'column-reverse';
       }
     } catch (_) {}
 
-    if (isColReverse) {
-      const afterAnchor = anchor.nextSibling;
-      if (this.glance.host.parentElement !== anchor.parentElement ||
-          this.glance.host !== anchor.nextElementSibling) {
-        anchor.parentElement.insertBefore(this.glance.host, afterAnchor);
+    let mountInsideAnchor = false;
+    try {
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const aPos = window.getComputedStyle(anchor)?.position;
+        if (aPos === 'sticky' || aPos === 'fixed') {
+          mountInsideAnchor = true;
+        }
       }
-    } else {
-      if (this.glance.host.parentElement !== anchor.parentElement ||
-          this.glance.host !== anchor.previousElementSibling) {
-        anchor.parentElement.insertBefore(this.glance.host, anchor);
+    } catch (_) {}
+
+    if (this.adapter.provider === 'Claude' && anchor.tagName === 'FORM') {
+      mountInsideAnchor = true;
+    }
+
+    const alreadyInsideSticky = this.glance.host.parentElement === anchor && this.glance.host === anchor.firstElementChild;
+    if (mountInsideAnchor) {
+      if (!alreadyInsideSticky) {
+        anchor.insertBefore(this.glance.host, anchor.firstChild);
+      }
+    } else if (!alreadyInsideSticky) {
+      if (isColReverse) {
+        const afterAnchor = anchor.nextSibling;
+        if (this.glance.host.parentElement !== anchor.parentElement ||
+            this.glance.host !== anchor.nextElementSibling) {
+          anchor.parentElement.insertBefore(this.glance.host, afterAnchor);
+        }
+      } else {
+        if (this.glance.host.parentElement !== anchor.parentElement ||
+            this.glance.host !== anchor.previousElementSibling) {
+          anchor.parentElement.insertBefore(this.glance.host, anchor);
+        }
       }
     }
 
-    // Geometry check: only adjust if column-reverse moved it visually below
+    // Geometry check: adjust if column-reverse moved it below, or if sticky/scrolled parent pushed it far above anchor
     try {
-      if (isColReverse && typeof window !== 'undefined' && typeof this.glance.host.getBoundingClientRect === 'function' && typeof anchor.getBoundingClientRect === 'function') {
+      if (!mountInsideAnchor && typeof window !== 'undefined' && typeof this.glance.host.getBoundingClientRect === 'function' && typeof anchor.getBoundingClientRect === 'function') {
         const gRect = this.glance.host.getBoundingClientRect();
         const aRect = anchor.getBoundingClientRect();
-        if (gRect.height > 0 && aRect.height > 0 && gRect.top >= aRect.bottom - 4) {
+        if (isColReverse && gRect.height > 0 && aRect.height > 0 && gRect.top >= aRect.bottom - 4) {
           anchor.parentElement.insertBefore(this.glance.host, anchor);
+        } else if (gRect.height > 0 && aRect.height > 0 && gRect.bottom < aRect.top - 120) {
+          anchor.insertBefore(this.glance.host, anchor.firstChild);
         }
       }
     } catch (_) {}
@@ -12435,8 +12387,8 @@ class Widgets {
 
     if (this.adapter.provider === 'Claude' && this.glance?.host?.style) {
       this.glance.host.style.marginBottom = '0';
-      this.glance.host.style.position = 'sticky';
-      this.glance.host.style.bottom = '0';
+      this.glance.host.style.position = 'relative';
+      this.glance.host.style.bottom = 'auto';
       this.glance.host.style.zIndex = '25';
     }
 
@@ -12499,7 +12451,6 @@ class Widgets {
     if (!this.glance) return;
     this._trackUsage(viewState);
     this._ensureGlanceMounted();
-    if (this.cap && !this.cap.host.isConnected) (document.body || document.documentElement).appendChild(this.cap.host);
     this._render();
   }
 
@@ -12519,20 +12470,12 @@ class Widgets {
       this.glance.host.classList.toggle('light', !dark);
       this.glance.host.classList.toggle('dark', dark);
     }
-    if (this.cap) {
-      this.cap.root.classList.toggle('light', !dark);
-      this.cap.root.classList.toggle('left', this.pos.capsule?.side === 'left');
-      this.cap.root.classList.toggle('top', !Number.isFinite(this.pos.capsule?.yFromBottom));
-      const capDisplay = s.widgets.capsule.enabled && this.loaded && !this.hidden ? '' : 'none';
-      if (this.cap.host.style.display !== capDisplay) this.cap.host.style.display = capDisplay;
-    }
 
-    const glanceDisplay = s.widgets.context.enabled && this.loaded && !this.hidden && this._routeVisible ? '' : 'none';
+    const glanceDisplay = s.widgets.context.enabled && this.loaded && this._routeVisible ? '' : 'none';
     if (this.glance.host.style.display !== glanceDisplay) this.glance.host.style.display = glanceDisplay;
 
     const ready = Boolean(this.vm) && this.vm.ready !== false;
     this._renderGlance(ready);
-    this.cap?.drag.place();
 
     if (ready && s.context.alerts && this.glance.host.style.display !== 'none') {
       this._maybeAlert(this.vm);
@@ -12588,63 +12531,7 @@ class Widgets {
     ]);
   }
 
-  // ------------------------------------------------------------------ Capsule pill
-
-  async _capsuleClick() {
-    if (typeof chrome === 'undefined' || !chrome.runtime?.id) return this._capsuleStatus({ state: 'error', text: 'Extension updated: reload the page' });
-    if (this.run) return this._cancelRun();
-    if (this._capturing) return;
-    this._capturing = true;
-    this._waiting = false;
-    this._capsuleText('Working…');
-    try {
-      const run = await captureCapsule({
-        method: this.settings.capsule.method,
-        page: this.page,
-        store: new CapsuleStore(this._storage()),
-        onStatus: (st) => this._capsuleStatus(st)
-      });
-      if (this._waiting) { this.run = run; if (!this.settings.widgets.capsule.enabled) this._cancelRun(); }
-    } catch (_) {
-      this._capsuleStatus({ state: 'error', text: 'Capsule failed' });
-    } finally {
-      this._capturing = false;
-    }
-  }
-
-  _cancelRun() {
-    const run = this.run;
-    this.run = null;
-    run?.cancel();
-  }
-
-  _capsuleStatus(st) {
-    this._waiting = st.state === 'waiting';
-    if (!this._waiting) this.run = null;
-    if (st.state === 'waiting') this._capsuleText('Press Enter to send');
-    else if (st.state === 'saved') this._capsuleText(st.reason === 'limit' ? 'Limit reached: saved with Quick ✓' : 'Saved ✓ · edit in side panel', 4000);
-    else if (st.state === 'error') this._capsuleText(st.text || 'Capsule failed', 3000);
-    else this._capsuleText(CAPSULE_LABEL);
-  }
-
-  _capsuleText(text, ms) {
-    clearTimeout(this._capTimer);
-    if (!this.cap) return;
-    setText(this.cap.label, text);
-    if (ms) this._capTimer = setTimeout(() => this._capsuleText(CAPSULE_LABEL), ms);
-    this.cap.drag.place();
-  }
-
   // ------------------------------------------------------------------ alerts & sidebar badges
-
-  _toast(text, ms = 1500) {
-    if (!this.glance?.toast) return;
-    const t = this.glance.toast;
-    t.textContent = text;
-    show(t, true);
-    clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => { show(t, false); }, ms);
-  }
 
   _maybeAlert(vm) {
     if (!vm.ready || vm.percentage === null) return;
@@ -12793,13 +12680,6 @@ class Widgets {
         this.drawerOpen = false;
       }
     } catch (_) {}
-  }
-
-  _savePos() {
-    clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => {
-      try { this._storage()?.set({ [this._storeKey]: { pos: this.pos } }).catch(() => {}); } catch (_) {}
-    }, 200);
   }
 }
 
@@ -13005,8 +12885,6 @@ class ConversationClient {
           response = await doFetch();
         }
 
-        if (timeoutId) clearTimeout(timeoutId);
-
         if (!response.ok) {
           const status = response.status;
           let errorMessage = `HTTP error ${status}`;
@@ -13041,11 +12919,11 @@ class ConversationClient {
         return { success: true, data: rawData };
 
       } catch (err) {
-        if (timeoutId) clearTimeout(timeoutId);
-
-        const isAbort = err.name === 'AbortError';
-        const errorMessage = isAbort ? 'Request timed out after 8s' : (err.message || 'Network fetch failure');
+        const isAbort = err?.name === 'AbortError';
+        const errorMessage = isAbort ? 'Request timed out after 8s' : (err?.message || 'Network fetch failure');
         return { success: false, error: errorMessage, isNetworkError: true };
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
     })();
 
@@ -14350,12 +14228,14 @@ class ChatGPTDOMObserver {
     }
 
     // Also monitor URL/SPA navigation changes
-    window.addEventListener('popstate', () => this.handleNavigation());
+    this._onPopState = () => this.handleNavigation();
+    window.addEventListener('popstate', this._onPopState);
     this.pollUrlChange();
     // Background tabs throttle timers (up to once a minute); re-read as soon as the tab is shown again
-    document.addEventListener('visibilitychange', () => {
+    this._onVisibilityChange = () => {
       if (document.visibilityState === 'visible') this.triggerUpdate();
-    });
+    };
+    document.addEventListener('visibilitychange', this._onVisibilityChange);
 
     // Initial trigger
     this.triggerUpdate();
@@ -14424,7 +14304,8 @@ class ChatGPTDOMObserver {
    * Checks for SPA conversation route changes (/c/:id).
    */
   pollUrlChange() {
-    setInterval(() => {
+    if (this._pollTimer) clearInterval(this._pollTimer);
+    this._pollTimer = setInterval(() => {
       if (typeof window !== 'undefined' && window.location.href !== this.lastUrl) {
         this.handleNavigation();
       }
@@ -14467,6 +14348,18 @@ class ChatGPTDOMObserver {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this._pollTimer) {
+      clearInterval(this._pollTimer);
+      this._pollTimer = null;
+    }
+    if (this._onPopState && typeof window !== 'undefined') {
+      window.removeEventListener('popstate', this._onPopState);
+      this._onPopState = null;
+    }
+    if (this._onVisibilityChange && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._onVisibilityChange);
+      this._onVisibilityChange = null;
     }
   }
 }
@@ -14713,7 +14606,9 @@ function badgeSender(counters = {}, ms = 250) {
   const flush = () => {
     timer = null;
     if (!pending) return;
-    chrome.runtime.sendMessage({ type: 'CONTEXT_UPDATED', payload: pending }).catch(() => {}); // Worker may be asleep
+    try {
+      Promise.resolve(chrome.runtime.sendMessage({ type: 'CONTEXT_UPDATED', payload: pending })).catch(() => {}); // Worker may be asleep
+    } catch (_) {}
     pending = null;
     counters.syncsSent = (counters.syncsSent || 0) + 1;
     timer = setTimeout(flush, ms); // Window stays open: a burst collapses into one trailing send
@@ -14798,7 +14693,6 @@ function addIntelligence(state, { conversationId, awaitingData, attachments, isL
  * Coordinates DOM extraction, model detection, tokenization,
  * context calculation, UI HUD updates, and background messaging.
  */
-
 
 
 
@@ -14963,119 +14857,6 @@ function chatgptLimits(raw, now = Date.now()) {
  *   ]
  * }
  */
-function buildChatGptContractData(first = {}, second = null) {
-  const state = second || first || {};
-  const contextState = state.context || {};
-
-  let used = typeof contextState.used === 'number'
-    ? contextState.used
-    : (state.tokens?.totalMeasurable ?? state.tokens?.used ?? state.usedTokens ?? null);
-  if (used === null) {
-    if (Array.isArray(state.messages)) {
-      used = state.messages.reduce((sum, m) => sum + (m.tokens || 0), 0);
-    } else {
-      used = 0;
-    }
-  }
-
-  const limit = contextState.limit || state.contextLimit || state.model?.contextWindow || 128000;
-
-  let uTokens = 0;
-  let aTokens = 0;
-  let sTokens = 0;
-
-  if (used > 0) {
-    uTokens = contextState.segments?.find(s => s.id === 'user')?.tokens
-      ?? state.tokens?.user ?? state.stats?.user ?? state.breakdown?.user
-      ?? (Array.isArray(state.messages) ? state.messages.filter(m => m.role === 'user').reduce((s, m) => s + (m.tokens || 0), 0) : 0);
-    aTokens = contextState.segments?.find(s => s.id === 'assistant')?.tokens
-      ?? state.tokens?.assistant ?? state.stats?.assistant ?? state.breakdown?.assistant
-      ?? (Array.isArray(state.messages) ? state.messages.filter(m => m.role === 'assistant').reduce((s, m) => s + (m.tokens || 0), 0) : 0);
-    sTokens = contextState.segments?.find(s => s.id === 'system')?.tokens
-      ?? state.tokens?.hidden ?? state.stats?.hidden ?? state.breakdown?.system ?? 0;
-  }
-
-  // Fix B1 & Fix B2: Segment percentages computed against the total model limit (e.g. 128,000)
-  // At 0 usage: used = 0, tokens = 0, percent = 0
-  const uPct = (limit > 0 && uTokens > 0) ? Math.round((uTokens / limit) * 100) : 0;
-  const aPct = (limit > 0 && aTokens > 0) ? Math.round((aTokens / limit) * 100) : 0;
-  const sPct = (limit > 0 && sTokens > 0) ? Math.round((sTokens / limit) * 100) : 0;
-
-  // Determine limits
-  let rawLimits = [];
-  if (state.limitsProgress || state.modelLimits || state.limits_progress || state.model_limits) {
-    rawLimits = chatgptLimits(state);
-  } else if (state.requestObserver?.getObservedLimits) {
-    rawLimits = chatgptLimits(state.requestObserver.getObservedLimits());
-  } else if (state.observedLimits) {
-    rawLimits = chatgptLimits(state.observedLimits);
-  } else if (Array.isArray(state.limits)) {
-    rawLimits = state.limits;
-  }
-
-  // Normalize limits according to contract: strictly NO 5h row
-  const normalizedLimits = rawLimits
-    .filter(l => {
-      if (!l) return false;
-      const id = String(l.id || l.key || '').toLowerCase();
-      const label = String(l.label || '').toLowerCase();
-      return id !== '5h' && id !== 'session' && !label.includes('5h') && !label.includes('session');
-    })
-    .map(l => {
-      const id = l.id || l.key || l.feature || (l.model ? `model:${l.model}` : 'feature');
-      const label = l.label || featureLabel(id);
-      const remaining = typeof l.remaining === 'number' ? l.remaining : null;
-      const total = typeof l.total === 'number'
-        ? l.total
-        : (typeof l.used === 'number' && remaining !== null ? l.used + remaining : (remaining !== null ? remaining : 0));
-      const usedVal = typeof l.used === 'number'
-        ? l.used
-        : (typeof total === 'number' && remaining !== null ? Math.max(0, total - remaining) : (remaining === 0 ? total : 0));
-      const resetsAt = typeof l.resetsAt === 'number'
-        ? l.resetsAt
-        : (l.resetsAt ? (Date.parse(l.resetsAt) || null) : (l.resetAfter ? (Date.parse(l.resetAfter) || null) : null));
-      return {
-        id,
-        label,
-        used: usedVal,
-        total,
-        resetsAt,
-        source: 'interceptor'
-      };
-    });
-
-  const isAuthoritative = state.observables?.dataSource === 'authoritative' || state.context?.source === 'api';
-  const isStream = state.observables?.dataSource === 'stream' || state.context?.source === 'stream';
-  const isDom = state.observables?.dataSource?.startsWith('dom') || state.context?.source === 'dom' || state.source === 'dom';
-  const source = contextState.source || (isAuthoritative ? 'api' : (isStream ? 'stream' : (isDom ? 'dom' : 'estimate')));
-
-  // ChatGPT context token values are estimates (o200k_base BPE + 2,500 system prompt estimate)
-  const confidence = 'estimate';
-
-  const usedPrefix = formatTokens(used, { approx: true }) || '~0';
-  const contextText = limit ? `${usedPrefix} / ${formatTokens(limit)}` : usedPrefix;
-
-  return {
-    provider: 'chatgpt',
-    context: {
-      used,
-      limit,
-      segments: [
-        { id: 'user', label: 'You', tokens: uTokens, percent: uPct },
-        { id: 'assistant', label: 'ChatGPT & tools', tokens: aTokens, percent: aPct },
-        { id: 'system', label: 'System & memory', tokens: sTokens, percent: sPct }
-      ],
-      source,
-      confidence,
-      approx: true,
-      text: contextText
-    },
-    limits: normalizedLimits
-  };
-}
-
-const buildChatGPTContractData = buildChatGptContractData;
-
 /**
  * Rolling timing samples (last `size` per metric) for the performance section of diagnostics.
  */
@@ -15116,6 +14897,40 @@ class PerfStats {
   }
 }
 
+function findChatGPTInput(doc = document) {
+  const isVisible = (el) => {
+    if (!el) return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      if (r && r.width === 0 && r.height === 0) return false;
+    }
+    return true;
+  };
+  const selectors = [
+    '#prompt-textarea',
+    '[data-testid="prompt-textarea"]',
+    'div#prompt-textarea',
+    'div[contenteditable="true"][id*="prompt"]',
+    'div[contenteditable="true"][role="textbox"]',
+    'form [contenteditable="true"]',
+    'form textarea',
+    'textarea[placeholder*="message" i]',
+    'textarea[placeholder*="ChatGPT" i]',
+    'textarea[data-id]',
+    '[data-id="root"] textarea',
+    '[data-id="root"] [contenteditable="true"]'
+  ];
+  for (const sel of selectors) {
+    const matches = typeof doc.querySelectorAll === 'function'
+      ? doc.querySelectorAll(sel)
+      : [doc.querySelector(sel)].filter(Boolean);
+    for (const el of matches) {
+      if (el && !el.closest?.('.writing-block-editor') && isVisible(el)) return el;
+    }
+  }
+  return doc.querySelector('form textarea') || doc.querySelector('form');
+}
+
 class ContentScriptCoordinator {
   constructor(modelLimitsDb) {
     this.tokenizer = new Tokenizer();
@@ -15137,27 +14952,7 @@ class ContentScriptCoordinator {
     // UI adapter: the only ChatGPT-specific UI knowledge is the name and where the input is
     this.overlayUI = new Widgets({
       provider: 'ChatGPT',
-      findInput: () => {
-        const selectors = [
-          '#prompt-textarea',
-          '[data-testid="prompt-textarea"]',
-          'div#prompt-textarea',
-          'div[contenteditable="true"][id*="prompt"]',
-          'div[contenteditable="true"][role="textbox"]',
-          'form [contenteditable="true"]',
-          'form textarea',
-          'textarea[placeholder*="message" i]',
-          'textarea[placeholder*="ChatGPT" i]',
-          'textarea[data-id]',
-          '[data-id="root"] textarea',
-          '[data-id="root"] [contenteditable="true"]'
-        ];
-        for (const sel of selectors) {
-          const el = document.querySelector(sel);
-          if (el) return el;
-        }
-        return document.querySelector('form textarea') || document.querySelector('form');
-      },
+      findInput: () => findChatGPTInput(document),
       replySelector: "[data-message-author-role='assistant']",
       userSelector: "[data-message-author-role='user']",
       countTokens: (text) => this.tokenizer.countTokens(text),
@@ -15896,18 +15691,6 @@ class ContentScriptCoordinator {
   }
 
   /**
-   * Returns standardized shared contract data for ChatGPT:
-   * {
-   *   provider: "chatgpt",
-   *   context: { used, limit, segments, source, confidence, approx, text },
-   *   limits: [{ id, label, used, total, resetsAt, source }]
-   * }
-   */
-  toContractData(state = null) {
-    return buildChatGptContractData(state || this.latestState || this._lastViewState || this);
-  }
-
-  /**
    * Latency + work counters for the "performance" section of diagnostics (milliseconds).
    *   passMs          whole analysis pass, including any wait for the network
    *   networkWaitMs   time a pass waited for session / conversation data (0 when served from cache)
@@ -16377,10 +16160,10 @@ const ClaudeProvider = {
       return Number.isFinite(t) ? t : null;
     };
     const out = [];
-    const add = (key, label, val, resetsAt) => {
+    const add = (key, label, val, resetsAt, isPercent = false) => {
       const num = Number(val);
       if (!Number.isFinite(num) || num < 0) return;
-      const pct = num <= 1 && num > 0 ? Math.round(num * 100) : Math.min(100, Math.round(num));
+      const pct = !isPercent && num <= 1 && num > 0 ? Math.round(num * 100) : Math.min(100, Math.round(num));
       out.push({ id: key, key, label, used: pct, total: 100, percent: pct, resetsAt: at(resetsAt), source: 'api' });
     };
 
@@ -16388,10 +16171,11 @@ const ClaudeProvider = {
       for (const l of usage.limits) {
         if (!l || typeof l !== 'object') continue;
         const model = l.scope?.model?.display_name;
-        const val = l.percent ?? l.utilization;
-        if (l.kind === 'session' || l.kind === '5h' || l.kind === 'five_hour') add('5h', '5h', val, l.resets_at);
-        else if (l.kind === 'weekly_all' || l.kind === '7d' || l.kind === 'seven_day') add('weekly', 'Weekly', val, l.resets_at);
-        else if (l.kind === 'weekly_scoped' && model) add(`weekly:${model}`, `Weekly · ${model}`, val, l.resets_at);
+        const hasPercent = l.percent !== undefined && l.percent !== null;
+        const val = hasPercent ? l.percent : l.utilization;
+        if (l.kind === 'session' || l.kind === '5h' || l.kind === 'five_hour') add('5h', '5h', val, l.resets_at, hasPercent);
+        else if (l.kind === 'weekly_all' || l.kind === '7d' || l.kind === 'seven_day') add('weekly', 'Weekly', val, l.resets_at, hasPercent);
+        else if (l.kind === 'weekly_scoped' && model) add(`weekly:${model}`, `Weekly · ${model}`, val, l.resets_at, hasPercent);
       }
     }
 
@@ -16406,8 +16190,9 @@ const ClaudeProvider = {
     for (const [field, key, label] of top) {
       if (usage[field] && !out.some(o => o.id === key || o.key === key)) {
         const bucket = usage[field];
-        const val = bucket.utilization ?? bucket.percent;
-        add(key, label, val, bucket.resets_at);
+        const hasUtil = bucket.utilization !== undefined && bucket.utilization !== null;
+        const val = hasUtil ? bucket.utilization : bucket.percent;
+        add(key, label, val, bucket.resets_at, !hasUtil);
       }
     }
     return out;
@@ -17528,7 +17313,7 @@ class ProviderCoordinator {
     if (!store) return;
 
     if (p.name === 'Claude' || p.name === 'Gemini') {
-      const winKey = `limits:${p.name}:window`;
+      const winKey = this._limitKey('window');
       store.get(winKey).then(r => {
         if (r?.[winKey] && !this._storedWindow) this._storedWindow = r[winKey];
       }).catch(() => {});
@@ -17537,15 +17322,15 @@ class ProviderCoordinator {
     if (!p.limitStreamSource) return;
     const key = this._limitKey();
     const accountKey = this._limitKey('account');
-    const fallbackStreamKey = `limits:${p.name}`;
-    const fallbackAccountKey = `limits:${p.name}:account`;
+    const org = this._getOrgScope();
+    const keysToRead = org ? [key, accountKey] : [key, accountKey, `limits:${p.name}`, `limits:${p.name}:account`];
 
-    store.get([key, accountKey, fallbackStreamKey, fallbackAccountKey]).then(r => {
-      const streamData = r?.[key] || r?.[fallbackStreamKey];
+    store.get(keysToRead).then(r => {
+      const streamData = r?.[key] || (!org ? r?.[`limits:${p.name}`] : null);
       if (streamData && (!this._streamLimits || (streamData.at || 0) >= (this._streamLimits.at || 0))) {
         this._streamLimits = streamData;
       }
-      const accountData = r?.[accountKey] || r?.[fallbackAccountKey];
+      const accountData = r?.[accountKey] || (!org ? r?.[`limits:${p.name}:account`] : null);
       if (accountData && (!this._accountLimits || (accountData.at || 0) >= (this._accountLimitsAt || 0))) {
         this._accountLimits = accountData.limits;
         this._accountLimitsAt = accountData.at;
@@ -17595,7 +17380,9 @@ class ProviderCoordinator {
     if (typeof window === 'undefined') return;
     const store = typeof chrome !== 'undefined' ? chrome.storage?.local : null;
     this._loadStoredLimits();
-    window.addEventListener('message', (e) => {
+    if (!p.limitStreamSource || typeof p.parseMessageLimit !== 'function') return;
+    this._onLimitMessage = (e) => {
+      if (e.source && e.source !== window) return;
       if (e.origin && typeof location !== 'undefined' && e.origin !== location.origin) return;
       const data = e.data;
       if (!data || typeof data !== 'object') return;
@@ -17608,10 +17395,12 @@ class ProviderCoordinator {
       if (!limits || !limits.length) return;
       this._streamLimits = { limits, at: Date.now() };
       const key = this._limitKey();
-      const fallbackKey = `limits:${p.name}`;
-      store?.set({ [key]: this._streamLimits, [fallbackKey]: this._streamLimits }).catch(() => {});
+      const org = this._getOrgScope();
+      const payload = org ? { [key]: this._streamLimits } : { [key]: this._streamLimits, [`limits:${p.name}`]: this._streamLimits };
+      store?.set(payload).catch(() => {});
       this.handleDOMChange();
-    });
+    };
+    window.addEventListener('message', this._onLimitMessage);
   }
 
   /**
@@ -17654,7 +17443,7 @@ class ProviderCoordinator {
       const { limit: sessionLimit, window } = this.provider.resolveSessionWindow(messages, model, now, this._storedWindow);
       if (window && typeof chrome !== 'undefined' && chrome.storage?.local) {
         this._storedWindow = window;
-        const winKey = `limits:${this.provider.name}:window`;
+        const winKey = this._limitKey('window');
         chrome.storage.local.set({ [winKey]: window }).catch(() => {});
       }
       const existingSessionIdx = limits.findIndex(l => l.id === '5h' || l.key === '5h' || l.key === 'session');
@@ -17699,6 +17488,7 @@ class ProviderCoordinator {
         this._streamLimits = null;
         this._accountLimits = null;
         this._accountLimitsAt = 0;
+        this._storedWindow = null;
         this._api = null;
         this._apiFailure = null;
         this._loadStoredLimits();

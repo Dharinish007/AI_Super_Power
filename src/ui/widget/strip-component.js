@@ -39,9 +39,9 @@ export class StripComponent {
     this.drawerOpen = false;
     this.devOpen = false;
     this._data = null;
-    this._hoverTimer = null;
     this._ctxHoverTimer = null;
     this._ctxPinned = false;
+    this._countdownTarget = null;
     this._expandedCategories = new Set();
     this._limitLeaveTimer = null;
     this._ringLimit = null;
@@ -177,9 +177,6 @@ export class StripComponent {
     // 3. Weekly Usage wrapper
     this.weeklyWrap = h('div', 'strip-weekly-wrap hide', this.stripLeft);
 
-    // Divider between top row and bottom row (kept hidden for compatibility)
-    this.stripDivider = h('div', 'strip-divider hide', this.strip);
-
     // ChatGPT Usage button & popover
     this.limitBtn = h('button', 'acm-limit-btn hide', this.stripLeft, 'Usage');
     this.limitBtn.type = 'button';
@@ -237,10 +234,6 @@ export class StripComponent {
 
     this.ringBtn.appendChild(this.svg);
 
-    // Hidden center wrap (kept for backwards compatibility if referenced)
-    this.ringCenterWrap = h('div', 'ctx-ring-center-wrap hide', this.ctxRingWrap);
-    this.ringCenterText = h('span', 'ctx-ring-center-text', this.ringCenterWrap, '—');
-
     // Percentage directly beside the circle
     this.ctxVal = h('span', 'ctx-pct', this.ctxRingWrap, '—');
 
@@ -255,9 +248,7 @@ export class StripComponent {
     this.menuEl.setAttribute('role', 'menu');
     const menuItems = [
       { label: '↻ Refresh', action: () => this.callbacks.onRefresh?.() },
-      { label: '↗ Export chat', action: () => this.callbacks.onExportClick?.() },
-      { sep: true },
-      { label: 'Hide strip', destructive: true, action: () => this.callbacks.onHideStrip?.() }
+      { label: '↗ Export chat', action: () => this.callbacks.onExportClick?.() }
     ];
     for (const item of menuItems) {
       if (item.sep) {
@@ -335,7 +326,6 @@ export class StripComponent {
 
     // Wire up CLICK interaction on ChatGPT Usage button
     const openLimitBox = () => {
-      clearTimeout(this._limitHoverTimer);
       this._renderLimitBox();
       this._positionPopover(this.limitBox, this.limitBtn);
       show(this.limitBox, true);
@@ -412,13 +402,6 @@ export class StripComponent {
     if (notify && this.callbacks.onToggleDrawer) {
       this.callbacks.onToggleDrawer(open);
     }
-  }
-
-  _closeAllPopovers() {
-    show(this.ctxPopover, false);
-    show(this.limitBox, false);
-    if (this.ringBtn) this.ringBtn.setAttribute('aria-expanded', 'false');
-    if (this.limitBtn) this.limitBtn.setAttribute('aria-expanded', 'false');
   }
 
   /**
@@ -774,12 +757,16 @@ export class StripComponent {
     // Display left container (Usage button on ChatGPT, or Session/Weekly bars on Claude/Gemini)
     show(this.usageRowsWrap, !isChatGPT && hasSessionInLeft);
     show(this.stripTop, (isChatGPT && !isFreshChat) || hasSessionInLeft);
-    show(this.stripDivider, !isChatGPT && visibleRows.length > 0);
 
     if (primaryResetTs && primaryResetEl && data.features?.countdown !== false) {
       this._activeResetEl = primaryResetEl;
-      this._countdown.start(primaryResetTs);
+      if (this._countdownTarget !== primaryResetTs) {
+        this._countdownTarget = primaryResetTs;
+        this._countdown.start(primaryResetTs);
+      }
     } else {
+      this._countdownTarget = null;
+      this._activeResetEl = null;
       this._countdown.stop();
     }
 
@@ -1075,7 +1062,7 @@ export class StripComponent {
   }
 
   _onCountdownTick(text) {
-    if (!text) return;
+    if (!text || typeof document === 'undefined') return;
     if (this._activeResetEl) {
       this._renderResetText(this._activeResetEl, text, this._data?.provider === 'Claude');
     }

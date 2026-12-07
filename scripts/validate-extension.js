@@ -57,6 +57,18 @@ for (const [size, iconRelPath] of Object.entries(manifest.icons)) {
   assert(fs.existsSync(iconPath), `Icon file (${size}x${size}) exists: ${iconRelPath}`);
 }
 
+for (const [size, iconRelPath] of Object.entries(manifest.action?.default_icon || {})) {
+  const iconPath = path.join(rootDir, iconRelPath);
+  assert(fs.existsSync(iconPath), `Action default_icon (${size}x${size}) exists: ${iconRelPath}`);
+}
+
+for (const resGroup of manifest.web_accessible_resources || []) {
+  for (const resFile of resGroup.resources || []) {
+    const resPath = path.join(rootDir, resFile);
+    assert(fs.existsSync(resPath), `Web accessible resource exists: ${resFile}`);
+  }
+}
+
 for (const cs of manifest.content_scripts || []) {
   for (const jsFile of cs.js || []) {
     const csPath = path.join(rootDir, jsFile);

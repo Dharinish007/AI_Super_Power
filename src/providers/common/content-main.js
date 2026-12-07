@@ -22,7 +22,6 @@ import { ChatGPTDOMObserver } from '../chatgpt/chatgpt-dom.js';
 import { RequestObserver } from '../../../network/request-observer.js';
 import { badgeSender, conversationRef, diagnosticsSnapshot, limitEvidence, addIntelligence } from './coordinator-common.js';
 import { checkSelectorHealth } from './selector-health.js';
-import { formatTokens } from '../../ui/shared/formatters.js';
 import { ClaudeNavRail } from '../../features/nav-rail/nav-rail.js';
 
 export function isChatGPTChatRoute(url) {
@@ -169,119 +168,6 @@ export function chatgptLimits(raw, now = Date.now()) {
  *   ]
  * }
  */
-export function buildChatGptContractData(first = {}, second = null) {
-  const state = second || first || {};
-  const contextState = state.context || {};
-
-  let used = typeof contextState.used === 'number'
-    ? contextState.used
-    : (state.tokens?.totalMeasurable ?? state.tokens?.used ?? state.usedTokens ?? null);
-  if (used === null) {
-    if (Array.isArray(state.messages)) {
-      used = state.messages.reduce((sum, m) => sum + (m.tokens || 0), 0);
-    } else {
-      used = 0;
-    }
-  }
-
-  const limit = contextState.limit || state.contextLimit || state.model?.contextWindow || 128000;
-
-  let uTokens = 0;
-  let aTokens = 0;
-  let sTokens = 0;
-
-  if (used > 0) {
-    uTokens = contextState.segments?.find(s => s.id === 'user')?.tokens
-      ?? state.tokens?.user ?? state.stats?.user ?? state.breakdown?.user
-      ?? (Array.isArray(state.messages) ? state.messages.filter(m => m.role === 'user').reduce((s, m) => s + (m.tokens || 0), 0) : 0);
-    aTokens = contextState.segments?.find(s => s.id === 'assistant')?.tokens
-      ?? state.tokens?.assistant ?? state.stats?.assistant ?? state.breakdown?.assistant
-      ?? (Array.isArray(state.messages) ? state.messages.filter(m => m.role === 'assistant').reduce((s, m) => s + (m.tokens || 0), 0) : 0);
-    sTokens = contextState.segments?.find(s => s.id === 'system')?.tokens
-      ?? state.tokens?.hidden ?? state.stats?.hidden ?? state.breakdown?.system ?? 0;
-  }
-
-  // Fix B1 & Fix B2: Segment percentages computed against the total model limit (e.g. 128,000)
-  // At 0 usage: used = 0, tokens = 0, percent = 0
-  const uPct = (limit > 0 && uTokens > 0) ? Math.round((uTokens / limit) * 100) : 0;
-  const aPct = (limit > 0 && aTokens > 0) ? Math.round((aTokens / limit) * 100) : 0;
-  const sPct = (limit > 0 && sTokens > 0) ? Math.round((sTokens / limit) * 100) : 0;
-
-  // Determine limits
-  let rawLimits = [];
-  if (state.limitsProgress || state.modelLimits || state.limits_progress || state.model_limits) {
-    rawLimits = chatgptLimits(state);
-  } else if (state.requestObserver?.getObservedLimits) {
-    rawLimits = chatgptLimits(state.requestObserver.getObservedLimits());
-  } else if (state.observedLimits) {
-    rawLimits = chatgptLimits(state.observedLimits);
-  } else if (Array.isArray(state.limits)) {
-    rawLimits = state.limits;
-  }
-
-  // Normalize limits according to contract: strictly NO 5h row
-  const normalizedLimits = rawLimits
-    .filter(l => {
-      if (!l) return false;
-      const id = String(l.id || l.key || '').toLowerCase();
-      const label = String(l.label || '').toLowerCase();
-      return id !== '5h' && id !== 'session' && !label.includes('5h') && !label.includes('session');
-    })
-    .map(l => {
-      const id = l.id || l.key || l.feature || (l.model ? `model:${l.model}` : 'feature');
-      const label = l.label || featureLabel(id);
-      const remaining = typeof l.remaining === 'number' ? l.remaining : null;
-      const total = typeof l.total === 'number'
-        ? l.total
-        : (typeof l.used === 'number' && remaining !== null ? l.used + remaining : (remaining !== null ? remaining : 0));
-      const usedVal = typeof l.used === 'number'
-        ? l.used
-        : (typeof total === 'number' && remaining !== null ? Math.max(0, total - remaining) : (remaining === 0 ? total : 0));
-      const resetsAt = typeof l.resetsAt === 'number'
-        ? l.resetsAt
-        : (l.resetsAt ? (Date.parse(l.resetsAt) || null) : (l.resetAfter ? (Date.parse(l.resetAfter) || null) : null));
-      return {
-        id,
-        label,
-        used: usedVal,
-        total,
-        resetsAt,
-        source: 'interceptor'
-      };
-    });
-
-  const isAuthoritative = state.observables?.dataSource === 'authoritative' || state.context?.source === 'api';
-  const isStream = state.observables?.dataSource === 'stream' || state.context?.source === 'stream';
-  const isDom = state.observables?.dataSource?.startsWith('dom') || state.context?.source === 'dom' || state.source === 'dom';
-  const source = contextState.source || (isAuthoritative ? 'api' : (isStream ? 'stream' : (isDom ? 'dom' : 'estimate')));
-
-  // ChatGPT context token values are estimates (o200k_base BPE + 2,500 system prompt estimate)
-  const confidence = 'estimate';
-
-  const usedPrefix = formatTokens(used, { approx: true }) || '~0';
-  const contextText = limit ? `${usedPrefix} / ${formatTokens(limit)}` : usedPrefix;
-
-  return {
-    provider: 'chatgpt',
-    context: {
-      used,
-      limit,
-      segments: [
-        { id: 'user', label: 'You', tokens: uTokens, percent: uPct },
-        { id: 'assistant', label: 'ChatGPT & tools', tokens: aTokens, percent: aPct },
-        { id: 'system', label: 'System & memory', tokens: sTokens, percent: sPct }
-      ],
-      source,
-      confidence,
-      approx: true,
-      text: contextText
-    },
-    limits: normalizedLimits
-  };
-}
-
-export const buildChatGPTContractData = buildChatGptContractData;
-
 /**
  * Rolling timing samples (last `size` per metric) for the performance section of diagnostics.
  */
@@ -322,6 +208,40 @@ export class PerfStats {
   }
 }
 
+export function findChatGPTInput(doc = document) {
+  const isVisible = (el) => {
+    if (!el) return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      if (r && r.width === 0 && r.height === 0) return false;
+    }
+    return true;
+  };
+  const selectors = [
+    '#prompt-textarea',
+    '[data-testid="prompt-textarea"]',
+    'div#prompt-textarea',
+    'div[contenteditable="true"][id*="prompt"]',
+    'div[contenteditable="true"][role="textbox"]',
+    'form [contenteditable="true"]',
+    'form textarea',
+    'textarea[placeholder*="message" i]',
+    'textarea[placeholder*="ChatGPT" i]',
+    'textarea[data-id]',
+    '[data-id="root"] textarea',
+    '[data-id="root"] [contenteditable="true"]'
+  ];
+  for (const sel of selectors) {
+    const matches = typeof doc.querySelectorAll === 'function'
+      ? doc.querySelectorAll(sel)
+      : [doc.querySelector(sel)].filter(Boolean);
+    for (const el of matches) {
+      if (el && !el.closest?.('.writing-block-editor') && isVisible(el)) return el;
+    }
+  }
+  return doc.querySelector('form textarea') || doc.querySelector('form');
+}
+
 export class ContentScriptCoordinator {
   constructor(modelLimitsDb) {
     this.tokenizer = new Tokenizer();
@@ -343,27 +263,7 @@ export class ContentScriptCoordinator {
     // UI adapter: the only ChatGPT-specific UI knowledge is the name and where the input is
     this.overlayUI = new Widgets({
       provider: 'ChatGPT',
-      findInput: () => {
-        const selectors = [
-          '#prompt-textarea',
-          '[data-testid="prompt-textarea"]',
-          'div#prompt-textarea',
-          'div[contenteditable="true"][id*="prompt"]',
-          'div[contenteditable="true"][role="textbox"]',
-          'form [contenteditable="true"]',
-          'form textarea',
-          'textarea[placeholder*="message" i]',
-          'textarea[placeholder*="ChatGPT" i]',
-          'textarea[data-id]',
-          '[data-id="root"] textarea',
-          '[data-id="root"] [contenteditable="true"]'
-        ];
-        for (const sel of selectors) {
-          const el = document.querySelector(sel);
-          if (el) return el;
-        }
-        return document.querySelector('form textarea') || document.querySelector('form');
-      },
+      findInput: () => findChatGPTInput(document),
       replySelector: "[data-message-author-role='assistant']",
       userSelector: "[data-message-author-role='user']",
       countTokens: (text) => this.tokenizer.countTokens(text),
@@ -1099,18 +999,6 @@ export class ContentScriptCoordinator {
   /** Toolbar badge (service worker); see badgeSender. */
   syncState(state) {
     this._sendBadge(state);
-  }
-
-  /**
-   * Returns standardized shared contract data for ChatGPT:
-   * {
-   *   provider: "chatgpt",
-   *   context: { used, limit, segments, source, confidence, approx, text },
-   *   limits: [{ id, label, used, total, resetsAt, source }]
-   * }
-   */
-  toContractData(state = null) {
-    return buildChatGptContractData(state || this.latestState || this._lastViewState || this);
   }
 
   /**

@@ -38,10 +38,11 @@ export function sanitizeSheetName(raw, fallbackIndex = 1) {
     return `Table ${fallbackIndex}`;
   }
 
-  // Max 31 characters
+  // Max 31 characters, then strip any trailing quote exposed by truncation
   if (cleaned.length > 31) {
     cleaned = cleaned.slice(0, 31).trim();
   }
+  cleaned = cleaned.replace(/^'+|'+$/g, '').trim();
 
   return cleaned || `Table ${fallbackIndex}`;
 }

@@ -403,6 +403,11 @@ export function ContextView(parent, { settings = null, storage = null, actions }
   /** Update view with latest view state */
   function update(vm) {
     if (vm?.selectorHealth?.status === 'BROKEN') {
+      handoffSeq++;
+      if (countdownTimer !== null) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
       const brokenBand = thresholdBandFor(null);
       applyStatusBand(brokenBand);
       setAttr(ringArc, 'stroke-dashoffset', RING_CIRCUMFERENCE.toFixed(2));
@@ -422,6 +427,11 @@ export function ContextView(parent, { settings = null, storage = null, actions }
       show(actionBar, false);
       show(summarizeBtn, false);
       show(handoffActionBtn, false);
+      show(usageSec, false);
+      show(weeklySec, false);
+      setText(cellModel, 'Unknown');
+      setText(cellPlan, 'Unknown');
+      setText(cellTurns, '—');
       return;
     }
 
@@ -575,6 +585,9 @@ export function ContextView(parent, { settings = null, storage = null, actions }
           setText(entry.el, formatUsageText(entry, now));
         }
       }, 60000);
+    } else if (countdownEntries.length === 0 && countdownTimer !== null) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
     }
 
     setText(cellModel, safeVm.model || 'Unknown');
@@ -597,7 +610,7 @@ export function ContextView(parent, { settings = null, storage = null, actions }
       { label: 'Provider', value: safeVm.provider || '—' },
       { label: 'Model', value: modelStr || '—' },
       { label: 'Plan', value: safeVm.plan || 'Unknown' },
-      { label: 'Turns', value: ready ? String(safeVm.turns) : '—' }
+      { label: 'Turns', value: ready ? String(safeVm.turns ?? 0) : '—' }
     ]);
 
     const evSig = JSON.stringify(safeVm.evidence || []);

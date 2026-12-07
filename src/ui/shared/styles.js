@@ -164,6 +164,7 @@ export const STYLES = `
     background: var(--bg); border-bottom: 1px solid var(--border);
     display: flex; align-items: center;
   }
+  .panelpage > .tabs.sub { padding: 4px var(--sp-pad) 0; }
   .panelpage > .tabs .tab {
     padding: 6px 10px 8px; border-radius: 6px 6px 0 0;
     font-size: var(--sp-fs-body); font-weight: 600; color: var(--muted);
@@ -188,8 +189,8 @@ export const STYLES = `
 
   /* Glance Strip & Detail Drawer */
   .glance-container {
-    display: flex; flex-direction: column; width: 100%; max-width: 768px;
-    margin: 0 auto; box-sizing: border-box; position: sticky; bottom: 0; z-index: 25;
+    display: flex; flex-direction: column; width: 100%; max-width: 100%;
+    margin: 0; box-sizing: border-box; position: relative; z-index: 25;
   }
 
   .detail-drawer {
@@ -253,13 +254,14 @@ export const STYLES = `
   .strip-claude .ctx-msgs { font-size: 10.5px; color: var(--text); font-weight: 500; }
   .strip-claude .ctx-pct { font-size: 11px; font-weight: 600; color: var(--text); }
 
-  /* Strip Box (Usage Panel) - Matches main chat page background cleanly with no gap */
+  /* Strip Box (Usage Panel) - Visually transparent, flush with composer, no borders or shadows */
   .strip-box {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between;
-    width: 100%; min-height: 30px; padding: 4px 12px;
-    background: var(--acm-composer-bg, transparent);
+    width: 100%; min-height: 24px; padding: 2px 8px;
+    background: transparent;
     border: none;
-    border-radius: 10px;
+    border-radius: 0;
+    box-shadow: none;
     user-select: none; box-sizing: border-box; color: var(--acm-composer-text, var(--text));
     gap: 10px; position: relative; z-index: 30;
   }

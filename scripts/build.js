@@ -57,6 +57,7 @@ const MODULES = [
   // ── Layer 5: Core platform (settings, capsule, channels) ─────────────────
   'src/core/settings.js',
   'src/core/capsule.js',
+  'src/core/memory.js',
   'src/core/page-actions.js',
   'src/core/panel-channel.js',
 
@@ -75,7 +76,6 @@ const MODULES = [
   'src/features/nav-rail/nav-rail.js',
   'src/providers/claude/dom-block-parser.js',
   'src/providers/claude/claude-message-parser.js',
-  'src/providers/claude/claude-adapter.js',
 
   // ── Layer 4: UI shared primitives & in-page widget ───────────────────────
   'src/ui/shared/formatters.js',
@@ -149,13 +149,15 @@ ${MODULES.map(m => `  // --- ${m} ---\n  ${readCleanModule(m)}`).join('\n\n')}
 // Side panel: an extension page — no tokenizer, no site adapters; only views, formatters, and channel
 const PANEL_MODULES = [
   'src/core/settings.js',
+  'src/ui/shared/dom.js',
+  'src/engine/export/types.js',
   'src/ui/widget/widget-state.js',
   'src/core/capsule.js',
+  'src/core/memory.js',
   'src/core/panel-channel.js',
   'src/features/diagnostics/diagnostics-export.js',
   'src/features/handoff/handoff-suggestion.js',
   'src/ui/shared/formatters.js',
-  'src/ui/shared/dom.js',
   'src/ui/shared/tokens.js',
   'src/ui/shared/styles.js',
   'src/ui/sidepanel/context-panel-model.js',

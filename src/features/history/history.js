@@ -9,8 +9,6 @@
  * - SVG sparkline path generator: draws gaps as broken segments, NEVER drops to zero.
  */
 
-export const HISTORY_KEY_PREFIX = 'usage_history:';
-export const SAMPLE_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 export const ROLLING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const DOWNSAMPLE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const GAP_THRESHOLD_MS = 15 * 60 * 1000; // 15 minutes = gap break
@@ -66,7 +64,8 @@ export function downsampleHistory(points = [], now = Date.now()) {
   }
   downsampledOlder.sort((a, b) => a.t - b.t);
 
-  const merged = [...downsampledOlder, ...recentPoints];
+  const merged = [...downsampledOlder, ...recentPoints.map(p => ({ t: p.t, pct: p.pct }))];
+  merged.sort((a, b) => a.t - b.t);
 
   // Detect and tag gaps (>15m between adjacent points)
   for (let i = 1; i < merged.length; i++) {
@@ -105,7 +104,8 @@ export function addSample(history = [], pct, now = Date.now()) {
 export function generateSparklinePath(points = [], width = 120, height = 24) {
   if (!points || points.length === 0) return '';
   if (points.length === 1) {
-    const y = Math.round(height * (1 - points[0].pct / 100));
+    const clampedPct = Math.max(0, Math.min(100, points[0].pct));
+    const y = Math.round((height - (clampedPct / 100) * (height - 4) - 2) * 10) / 10;
     return `M 0 ${y} L ${width} ${y}`;
   }
 

@@ -46,6 +46,8 @@ export class AlertManager {
       this.chatState.set(chatId, state);
     }
 
+    let firedResult = null;
+
     // 1. Context alert check
     if (typeof contextPct === 'number' && Number.isFinite(contextPct)) {
       if (contextPct >= 80 && !state.contextAlerted) {
@@ -55,7 +57,7 @@ export class AlertManager {
           ? `Context usage is est. ~${Math.round(contextPct)}%`
           : `Context usage reached ${Math.round(contextPct)}%`;
         this.toastFn(msg);
-        return { fired: true, type: 'context', message: msg };
+        firedResult = { fired: true, type: 'context', message: msg };
       } else if (contextPct < 70) {
         // Re-arm when dropping below 70%
         state.contextAlerted = false;
@@ -71,14 +73,14 @@ export class AlertManager {
           ? `Session usage is est. ~${Math.round(sessionPct)}%`
           : `Session usage reached ${Math.round(sessionPct)}%`;
         this.toastFn(msg);
-        return { fired: true, type: 'session', message: msg };
+        if (!firedResult) firedResult = { fired: true, type: 'session', message: msg };
       } else if (sessionPct < 70) {
         // Re-arm when dropping below 70%
         state.sessionAlerted = false;
       }
     }
 
-    return { fired: false };
+    return firedResult || { fired: false };
   }
 }
 

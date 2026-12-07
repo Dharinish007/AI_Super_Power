@@ -241,24 +241,3 @@ export function usageState(percent) {
   if (percent <= 85) return 'amber';
   return 'red';
 }
-
-/**
- * Formats a reset timestamp in plain clock format ("resets 2:30 PM" or "resets Wed 9:30 AM").
- * Returns null if missing or invalid.
- * @param {string|number|null|undefined} resetsAt
- * @param {number} [now=Date.now()]
- * @returns {string|null}
- */
-export function formatClockReset(resetsAt, now = Date.now()) {
-  if (!resetsAt) return null;
-  const ts = typeof resetsAt === 'number' ? resetsAt : Date.parse(resetsAt);
-  if (!Number.isFinite(ts)) return null;
-  const d = new Date(ts);
-  const nowDate = new Date(now);
-  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-  if (d.toDateString() === nowDate.toDateString()) {
-    return `resets ${timeStr}`;
-  }
-  const dayStr = d.toLocaleDateString([], { weekday: 'short' });
-  return `resets ${dayStr} ${timeStr}`;
-}

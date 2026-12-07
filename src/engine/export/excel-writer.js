@@ -23,9 +23,12 @@ import { resolveExportMeta } from './types.js';
  * @param {string|number|null|undefined} text
  * @returns {string}
  */
+const XML_ILLEGAL_RE = new RegExp(`[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\uFFFE\\uFFFF]`, 'g');
+
 export function escapeXml(text) {
   if (text === null || text === undefined) return '';
   return String(text)
+    .replace(XML_ILLEGAL_RE, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -227,8 +230,10 @@ export function buildWorksheetXml(headers, rows) {
     xml += `    <row r="${rowNum}">\n`;
     headers.forEach((h, colIdx) => {
       const ref = `${colToLetter(colIdx)}${rowNum}`;
-      const safe = escapeXml(String(h || '').slice(0, MAX_CELL_LENGTH));
-      xml += `      <c r="${ref}" s="1" t="inlineStr"><is><t>${safe}</t></is></c>\n`;
+      const strVal = String(h ?? '').slice(0, MAX_CELL_LENGTH);
+      const style = isFormulaRisk(strVal) ? '2' : '1';
+      const safe = escapeXml(strVal);
+      xml += `      <c r="${ref}" s="${style}" t="inlineStr"><is><t>${safe}</t></is></c>\n`;
     });
     xml += '    </row>\n';
     rowNum++;
@@ -242,7 +247,7 @@ export function buildWorksheetXml(headers, rows) {
       cells.forEach((val, colIdx) => {
         const ref = `${colToLetter(colIdx)}${rowNum}`;
 
-        if (typeof val === 'number' && !Number.isNaN(val)) {
+        if (typeof val === 'number' && Number.isFinite(val)) {
           xml += `      <c r="${ref}" s="0"><v>${val}</v></c>\n`;
         } else {
           let strVal = String(val !== undefined && val !== null ? val : '');
@@ -349,13 +354,15 @@ export function toExcel(data, extractedTables = null) {
   // 3. Add Notes sheet if no tables exist OR if unsupported items exist
   if (sheetsToGenerate.length === 0 || unsupportedItems.length > 0) {
     const meta = resolveExportMeta(safeData);
+    const parsedExportDate = safeData.exportedAt ? new Date(safeData.exportedAt) : new Date();
+    const exportedAtIso = Number.isFinite(parsedExportDate.getTime()) ? parsedExportDate.toISOString() : new Date().toISOString();
     const noteRows = [
       ['Title', safeData.title || 'Untitled Conversation'],
       ['Provider', meta.provider],
       ['Model', meta.model],
       ['Source', meta.sourceLabel],
       ['Evidence', meta.evidenceType],
-      ['Exported At', safeData.exportedAt ? new Date(safeData.exportedAt).toISOString() : new Date().toISOString()],
+      ['Exported At', exportedAtIso],
       ['Total Messages', messages.length],
       ['Total Tables', tables.length]
     ];
@@ -372,8 +379,13 @@ export function toExcel(data, extractedTables = null) {
       });
     }
 
+    const usedNames = new Set(sheetsToGenerate.map(s => String(s.name).toLowerCase()));
+    let notesName = 'Notes';
+    let suffixNum = 2;
+    while (usedNames.has(notesName.toLowerCase())) notesName = `Notes (${suffixNum++})`;
+
     sheetsToGenerate.push({
-      name: 'Notes',
+      name: notesName,
       headers: ['Property', 'Details'],
       rows: noteRows
     });

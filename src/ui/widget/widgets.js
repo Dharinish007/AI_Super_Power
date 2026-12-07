@@ -13,12 +13,11 @@
  *    Floating, draggable, unchanged prompt-capture tool.
  */
 
-import { CapsuleStore, captureCapsule } from '../../core/capsule.js';
 import { createPage } from '../../core/page-actions.js';
 import { SETTINGS_KEY, normalizeSettings, writeSettings } from '../../core/settings.js';
 import { chatIdFromHref, recordUsage } from './widget-state.js';
 import { STYLES } from '../shared/styles.js';
-import { h, setText, show, reducedMotion, RowList } from '../shared/dom.js';
+import { h, reducedMotion, RowList } from '../shared/dom.js';
 import { StripComponent } from './strip-component.js';
 import { getAdapterForProvider } from './strip-adapters.js';
 import { AlertManager } from '../../features/alerts/alerts.js';
@@ -27,18 +26,11 @@ import { addSample, downsampleHistory } from '../../features/history/history.js'
 import { ExportDialog } from './export-dialog.js';
 import { ClaudeMessageParser } from '../../providers/claude/claude-message-parser.js';
 
-const MARGIN = 8; // Viewport clamp
-const TOP_SAFE = 72; // Snap top: below the sites' top bars (Share, account buttons)
-const SNAP_Y = 48; // Snap to a top/bottom corner when released this close
-const DRAG_THRESHOLD = 4; // Pointer movement that turns a press into a drag
 const DEFAULT_POS = { context: { side: 'right', dx: 16, yFromBottom: 96 }, capsule: { side: 'right', dx: 16, yFromBottom: 52 } };
-const CAPSULE_LABEL = '💊 Capsule';
 const WIDGET_CSS = `
   .root.w { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
   .root.w.left { align-items: flex-start; }
   .root.w.top { flex-direction: column-reverse; }
-  .pill.dragging { cursor: grabbing; }
-  .pill.good .num { color: var(--good); } .pill.warn .num { color: var(--warn-text); } .pill.bad .num { color: var(--danger); }
   .root.w .toast { position: static; transform: none; max-width: 240px; opacity: 1; }
 `;
 
@@ -53,88 +45,6 @@ export function widgetPositions(stored) {
   if (validPos(p)) return { pos: { context: { side: p.side, dx: p.dx, y: p.y }, capsule: { ...DEFAULT_POS.capsule } }, migrated: true };
   const pick = (key) => (validPos(p?.[key]) ? p[key] : { ...DEFAULT_POS[key] });
   return { pos: { context: pick('context'), capsule: pick('capsule') }, migrated: false };
-}
-
-/**
- * Free drag for the Capsule pill: pointer events, translate3d, clamped to the viewport.
- */
-function makeDraggable(host, handle, getPos, onMoved) {
-  let drag = null;
-  let raf = null;
-  let placeRaf = null;
-  let justDragged = false;
-  const size = () => ({ w: host.offsetWidth || 120, h: host.offsetHeight || 32 });
-  const xy = () => {
-    const p = getPos();
-    const { w, h: ht } = size();
-    return { x: p.side === 'left' ? p.dx : innerWidth - w - p.dx, y: Number.isFinite(p.y) ? p.y : innerHeight - ht - p.yFromBottom };
-  };
-  const apply = (x, y) => {
-    const { w, h: ht } = size();
-    const cx = Math.round(Math.max(MARGIN, Math.min(x, innerWidth - w - MARGIN)));
-    const cy = Math.round(Math.max(MARGIN, Math.min(y, innerHeight - ht - MARGIN)));
-    const t = `translate3d(${cx}px, ${cy}px, 0)`;
-    if (host.style.transform !== t) host.style.transform = t;
-  };
-  const placeNow = () => { placeRaf = null; if (!drag?.moved) { const { x, y } = xy(); apply(x, y); } };
-  const place = () => { if (typeof requestAnimationFrame !== 'function') placeNow(); else placeRaf ??= requestAnimationFrame(placeNow); };
-  const settle = (x, y, snap, animate) => {
-    const { w, h: ht } = size();
-    const vw = innerWidth;
-    const vh = innerHeight;
-    const side = x + w / 2 < vw / 2 ? 'left' : 'right';
-    let dx = side === 'left' ? x : vw - w - x;
-    if (snap) {
-      dx = 16;
-      if (Math.abs(y - TOP_SAFE) < SNAP_Y) y = TOP_SAFE;
-      else if (Math.abs(vh - ht - MARGIN - y) < SNAP_Y) y = vh - ht - MARGIN;
-    }
-    dx = Math.max(MARGIN, Math.min(dx, vw - w - MARGIN));
-    y = Math.max(MARGIN, Math.min(y, vh - ht - MARGIN));
-    onMoved(y + ht / 2 > vh / 2 ? { side, dx, yFromBottom: vh - ht - y } : { side, dx, y });
-    if (animate && !reducedMotion()) {
-      host.style.transition = 'transform .15s ease';
-      setTimeout(() => { host.style.transition = ''; }, 170);
-    }
-    place();
-  };
-  handle.addEventListener('pointerdown', (e) => {
-    justDragged = false;
-    if (e.button !== 0) return;
-    const { x, y } = xy();
-    drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x0: x, y0: y, x, y, moved: false };
-    try { handle.setPointerCapture(e.pointerId); } catch (_) {}
-  });
-  handle.addEventListener('pointermove', (e) => {
-    const d = drag;
-    if (!d || e.pointerId !== d.id) return;
-    const dx = e.clientX - d.sx;
-    const dy = e.clientY - d.sy;
-    if (!d.moved) {
-      if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
-      d.moved = true;
-      handle.classList.add('dragging');
-      document.documentElement.style.userSelect = 'none';
-    }
-    e.preventDefault();
-    d.x = d.x0 + dx;
-    d.y = d.y0 + dy;
-    if (!raf) raf = requestAnimationFrame(() => { raf = null; apply(d.x, d.y); });
-  });
-  const end = (e) => {
-    const d = drag;
-    if (!d || e.pointerId !== d.id) return;
-    try { handle.releasePointerCapture(d.id); } catch (_) {}
-    drag = null;
-    if (!d.moved) return;
-    justDragged = true;
-    handle.classList.remove('dragging');
-    document.documentElement.style.userSelect = '';
-    settle(d.x, d.y, !e.altKey && e.type !== 'pointercancel', true);
-  };
-  handle.addEventListener('pointerup', end);
-  handle.addEventListener('pointercancel', end);
-  return { place, wasDragged: () => { const was = justDragged; justDragged = false; return was; } };
 }
 
 export class Widgets {
@@ -156,14 +66,10 @@ export class Widgets {
     this.pos = widgetPositions(null).pos;
     this.vm = null;
     this.glance = null;
-    this.cap = null;
     this.loaded = false;
-    this.hidden = false;
     this._routeVisible = true;
     this.drawerOpen = false; // Collapsed on first load
     this.devOpen = false;
-    this.run = null;
-    this._alerted = new Map();
     this.alertManager = new AlertManager({
       toastFn: (msg) => this.stripComponent?.showToast(msg, 4000)
     });
@@ -182,22 +88,15 @@ export class Widgets {
 
   mount() {
     if (this.glance || typeof document === 'undefined') return;
-    // Remove any leftover floating context host or capsule host
+    // Remove any leftover legacy floating host or capsule host
     document.getElementById('chatgpt-context-monitor-host')?.remove();
     document.getElementById('chatgpt-context-monitor-capsule')?.remove();
-    this.cap = null; // Capsules parked per user instructions: no floating pill
 
     this._buildGlance();
     this._ensureGlanceMounted();
 
     window.addEventListener('resize', () => this._render());
     window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => this._render());
-    window.addEventListener('keydown', (e) => {
-      if (!this.glance || !e.altKey || e.ctrlKey || e.metaKey || e.code !== 'KeyT') return;
-      e.preventDefault();
-      this.hidden = !this.hidden;
-      this._render();
-    }, true);
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local' || !changes[SETTINGS_KEY] || !this.glance) return;
@@ -238,35 +137,11 @@ export class Widgets {
     this._load().finally(() => { this.loaded = true; this._paintBadges(); this._render(); });
   }
 
-  _host(id, key) {
-    document.getElementById(id)?.remove();
-    const host = document.createElement('div');
-    host.id = id;
-    host.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483000;contain:layout style;will-change:transform;display:none;';
-    const shadow = host.attachShadow({ mode: 'open' });
-    h('style', null, shadow, STYLES + WIDGET_CSS);
-    const root = h('div', 'root w', shadow);
-    const pill = h('button', 'pill', root);
-    pill.type = 'button';
-    const drag = makeDraggable(host, pill, () => this.pos[key], (pos) => { this.pos[key] = pos; this._savePos(); this._render(); });
-    (document.body || document.documentElement).appendChild(host);
-    return { host, root, pill, drag, key };
-  }
-
-  _buildCapsule() {
-    if (!this.cap) return;
-    const { pill } = this.cap;
-    pill.title = 'Save this chat as a Capsule (method in Settings); click again to cancel. Drag to move.';
-    this.cap.label = h('span', null, pill, CAPSULE_LABEL);
-    this.cap.label.setAttribute('aria-live', 'polite');
-    pill.addEventListener('click', () => { if (!this.cap.drag.wasDragged()) this._capsuleClick(); });
-  }
-
   _buildGlance() {
     document.getElementById('chatgpt-context-monitor-glance')?.remove();
     const host = document.createElement('div');
     host.id = 'chatgpt-context-monitor-glance';
-    host.style.cssText = 'display:flex;flex-direction:column;align-items:stretch;width:100%;position:relative;z-index:30;margin:0 0 -6px;contain:layout style;';
+    host.style.cssText = 'display:flex;flex-direction:column;align-items:stretch;width:100%;position:relative;z-index:30;margin:0;contain:layout style;';
     const shadow = host.attachShadow({ mode: 'open' });
     h('style', null, shadow, STYLES + WIDGET_CSS);
 
@@ -290,12 +165,6 @@ export class Widgets {
       },
       onRefresh: () => {
         if (this.adapter.onRefresh) this.adapter.onRefresh();
-      },
-      onHideStrip: () => {
-        this.settings.widgets.context.enabled = false;
-        this._render();
-        const st = this._storage();
-        if (st) writeSettings(st, { widgets: { context: { enabled: false } } }).catch(() => {});
       }
     });
 
@@ -418,7 +287,8 @@ export class Widgets {
 
     let anchor;
     if (this.adapter.provider === 'Gemini') {
-      anchor = input.closest('input-area-v2, .input-area-v2, .input-area-container, .input-area, [class*="input-area"], [class*="chat-input"], chat-window-input, chat-window') ||
+      anchor = input.closest('input-area-v2, .input-area-v2') ||
+               input.closest('.input-area-container, .input-area, [class*="input-area"], [class*="chat-input"], chat-window-input, chat-window') ||
                input.closest('form, fieldset') ||
                input.parentElement;
     } else if (this.adapter.provider === 'ChatGPT') {
@@ -433,9 +303,11 @@ export class Widgets {
     }
 
     // Step up to ensure anchor is the outermost chat pill/box container
-    // rather than an inner element inside the pill card
+    // rather than an inner element inside the pill card (skip for Gemini input-area-v2 so it stays inside is-zero-state)
     try {
-      while (anchor && anchor.parentElement &&
+      const geminiBox = this.adapter.provider === 'Gemini' &&
+        (anchor?.tagName === 'INPUT-AREA-V2' || String(anchor?.className || '').includes('input-area-v2'));
+      while (!geminiBox && anchor && anchor.parentElement &&
              anchor.parentElement !== doc.body &&
              anchor.parentElement !== doc.documentElement &&
              !anchor.parentElement.matches?.('main, [role="main"], #chat-history, .conversation-container, .chat-history')) {
@@ -467,7 +339,14 @@ export class Widgets {
   _ensureGlanceMounted() {
     if (!this.glance || typeof document === 'undefined') return;
     const now = Date.now();
-    if (this.glance.host.isConnected && this.glance.host.parentElement && (now - (this._lastMountCheckAt || 0) < 1000)) {
+    let hostHidden = false;
+    try {
+      if (this.glance.host.isConnected && typeof this.glance.host.getBoundingClientRect === 'function') {
+        const hr = this.glance.host.getBoundingClientRect();
+        if (hr && hr.width === 0 && hr.height === 0) hostHidden = true;
+      }
+    } catch (_) {}
+    if (!hostHidden && this.glance.host.isConnected && this.glance.host.parentElement && (now - (this._lastMountCheckAt || 0) < 1000)) {
       return;
     }
     this._lastMountCheckAt = now;
@@ -481,9 +360,13 @@ export class Widgets {
     // If anchor sits inside a horizontal flex row, step up so the strip stacks vertically above it
     try {
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-        while (anchor.parentElement && anchor.parentElement !== document.body &&
-               /^row/.test(window.getComputedStyle(anchor.parentElement)?.flexDirection || '')) {
-          anchor = anchor.parentElement;
+        while (anchor.parentElement && anchor.parentElement !== document.body) {
+          const pCs = window.getComputedStyle(anchor.parentElement);
+          if ((pCs?.display === 'flex' || pCs?.display === 'inline-flex') && /^row/.test(pCs?.flexDirection || '')) {
+            anchor = anchor.parentElement;
+          } else {
+            break;
+          }
         }
       }
     } catch (_) {}
@@ -492,30 +375,54 @@ export class Widgets {
     let isColReverse = false;
     try {
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-        isColReverse = window.getComputedStyle(anchor.parentElement)?.flexDirection === 'column-reverse';
+        const pCs = window.getComputedStyle(anchor.parentElement);
+        isColReverse = (pCs?.display === 'flex' || pCs?.display === 'inline-flex') && pCs?.flexDirection === 'column-reverse';
       }
     } catch (_) {}
 
-    if (isColReverse) {
-      const afterAnchor = anchor.nextSibling;
-      if (this.glance.host.parentElement !== anchor.parentElement ||
-          this.glance.host !== anchor.nextElementSibling) {
-        anchor.parentElement.insertBefore(this.glance.host, afterAnchor);
+    let mountInsideAnchor = false;
+    try {
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const aPos = window.getComputedStyle(anchor)?.position;
+        if (aPos === 'sticky' || aPos === 'fixed') {
+          mountInsideAnchor = true;
+        }
       }
-    } else {
-      if (this.glance.host.parentElement !== anchor.parentElement ||
-          this.glance.host !== anchor.previousElementSibling) {
-        anchor.parentElement.insertBefore(this.glance.host, anchor);
+    } catch (_) {}
+
+    if (this.adapter.provider === 'Claude' && anchor.tagName === 'FORM') {
+      mountInsideAnchor = true;
+    }
+
+    const alreadyInsideSticky = this.glance.host.parentElement === anchor && this.glance.host === anchor.firstElementChild;
+    if (mountInsideAnchor) {
+      if (!alreadyInsideSticky) {
+        anchor.insertBefore(this.glance.host, anchor.firstChild);
+      }
+    } else if (!alreadyInsideSticky) {
+      if (isColReverse) {
+        const afterAnchor = anchor.nextSibling;
+        if (this.glance.host.parentElement !== anchor.parentElement ||
+            this.glance.host !== anchor.nextElementSibling) {
+          anchor.parentElement.insertBefore(this.glance.host, afterAnchor);
+        }
+      } else {
+        if (this.glance.host.parentElement !== anchor.parentElement ||
+            this.glance.host !== anchor.previousElementSibling) {
+          anchor.parentElement.insertBefore(this.glance.host, anchor);
+        }
       }
     }
 
-    // Geometry check: only adjust if column-reverse moved it visually below
+    // Geometry check: adjust if column-reverse moved it below, or if sticky/scrolled parent pushed it far above anchor
     try {
-      if (isColReverse && typeof window !== 'undefined' && typeof this.glance.host.getBoundingClientRect === 'function' && typeof anchor.getBoundingClientRect === 'function') {
+      if (!mountInsideAnchor && typeof window !== 'undefined' && typeof this.glance.host.getBoundingClientRect === 'function' && typeof anchor.getBoundingClientRect === 'function') {
         const gRect = this.glance.host.getBoundingClientRect();
         const aRect = anchor.getBoundingClientRect();
-        if (gRect.height > 0 && aRect.height > 0 && gRect.top >= aRect.bottom - 4) {
+        if (isColReverse && gRect.height > 0 && aRect.height > 0 && gRect.top >= aRect.bottom - 4) {
           anchor.parentElement.insertBefore(this.glance.host, anchor);
+        } else if (gRect.height > 0 && aRect.height > 0 && gRect.bottom < aRect.top - 120) {
+          anchor.insertBefore(this.glance.host, anchor.firstChild);
         }
       }
     } catch (_) {}
@@ -527,8 +434,8 @@ export class Widgets {
 
     if (this.adapter.provider === 'Claude' && this.glance?.host?.style) {
       this.glance.host.style.marginBottom = '0';
-      this.glance.host.style.position = 'sticky';
-      this.glance.host.style.bottom = '0';
+      this.glance.host.style.position = 'relative';
+      this.glance.host.style.bottom = 'auto';
       this.glance.host.style.zIndex = '25';
     }
 
@@ -591,7 +498,6 @@ export class Widgets {
     if (!this.glance) return;
     this._trackUsage(viewState);
     this._ensureGlanceMounted();
-    if (this.cap && !this.cap.host.isConnected) (document.body || document.documentElement).appendChild(this.cap.host);
     this._render();
   }
 
@@ -611,20 +517,12 @@ export class Widgets {
       this.glance.host.classList.toggle('light', !dark);
       this.glance.host.classList.toggle('dark', dark);
     }
-    if (this.cap) {
-      this.cap.root.classList.toggle('light', !dark);
-      this.cap.root.classList.toggle('left', this.pos.capsule?.side === 'left');
-      this.cap.root.classList.toggle('top', !Number.isFinite(this.pos.capsule?.yFromBottom));
-      const capDisplay = s.widgets.capsule.enabled && this.loaded && !this.hidden ? '' : 'none';
-      if (this.cap.host.style.display !== capDisplay) this.cap.host.style.display = capDisplay;
-    }
 
-    const glanceDisplay = s.widgets.context.enabled && this.loaded && !this.hidden && this._routeVisible ? '' : 'none';
+    const glanceDisplay = s.widgets.context.enabled && this.loaded && this._routeVisible ? '' : 'none';
     if (this.glance.host.style.display !== glanceDisplay) this.glance.host.style.display = glanceDisplay;
 
     const ready = Boolean(this.vm) && this.vm.ready !== false;
     this._renderGlance(ready);
-    this.cap?.drag.place();
 
     if (ready && s.context.alerts && this.glance.host.style.display !== 'none') {
       this._maybeAlert(this.vm);
@@ -680,63 +578,7 @@ export class Widgets {
     ]);
   }
 
-  // ------------------------------------------------------------------ Capsule pill
-
-  async _capsuleClick() {
-    if (typeof chrome === 'undefined' || !chrome.runtime?.id) return this._capsuleStatus({ state: 'error', text: 'Extension updated: reload the page' });
-    if (this.run) return this._cancelRun();
-    if (this._capturing) return;
-    this._capturing = true;
-    this._waiting = false;
-    this._capsuleText('Working…');
-    try {
-      const run = await captureCapsule({
-        method: this.settings.capsule.method,
-        page: this.page,
-        store: new CapsuleStore(this._storage()),
-        onStatus: (st) => this._capsuleStatus(st)
-      });
-      if (this._waiting) { this.run = run; if (!this.settings.widgets.capsule.enabled) this._cancelRun(); }
-    } catch (_) {
-      this._capsuleStatus({ state: 'error', text: 'Capsule failed' });
-    } finally {
-      this._capturing = false;
-    }
-  }
-
-  _cancelRun() {
-    const run = this.run;
-    this.run = null;
-    run?.cancel();
-  }
-
-  _capsuleStatus(st) {
-    this._waiting = st.state === 'waiting';
-    if (!this._waiting) this.run = null;
-    if (st.state === 'waiting') this._capsuleText('Press Enter to send');
-    else if (st.state === 'saved') this._capsuleText(st.reason === 'limit' ? 'Limit reached: saved with Quick ✓' : 'Saved ✓ · edit in side panel', 4000);
-    else if (st.state === 'error') this._capsuleText(st.text || 'Capsule failed', 3000);
-    else this._capsuleText(CAPSULE_LABEL);
-  }
-
-  _capsuleText(text, ms) {
-    clearTimeout(this._capTimer);
-    if (!this.cap) return;
-    setText(this.cap.label, text);
-    if (ms) this._capTimer = setTimeout(() => this._capsuleText(CAPSULE_LABEL), ms);
-    this.cap.drag.place();
-  }
-
   // ------------------------------------------------------------------ alerts & sidebar badges
-
-  _toast(text, ms = 1500) {
-    if (!this.glance?.toast) return;
-    const t = this.glance.toast;
-    t.textContent = text;
-    show(t, true);
-    clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => { show(t, false); }, ms);
-  }
 
   _maybeAlert(vm) {
     if (!vm.ready || vm.percentage === null) return;
@@ -885,12 +727,5 @@ export class Widgets {
         this.drawerOpen = false;
       }
     } catch (_) {}
-  }
-
-  _savePos() {
-    clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => {
-      try { this._storage()?.set({ [this._storeKey]: { pos: this.pos } }).catch(() => {}); } catch (_) {}
-    }, 200);
   }
 }

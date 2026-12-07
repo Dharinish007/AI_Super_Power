@@ -47,6 +47,13 @@ export function runAlertsTests() {
   res = manager.evaluate({ chatId: 'c4', contextPct: 90, enabled: false });
   assert('Disabled alerts do not fire', res.fired === false);
 
+  // Regression: context alert firing does not skip session re-arm or session alert
+  manager.evaluate({ chatId: 'c5', contextPct: 50, sessionPct: 85, sessionSource: 'measured' });
+  const bothRes = manager.evaluate({ chatId: 'c5', contextPct: 85, contextSource: 'measured', sessionPct: 50, sessionSource: 'measured' });
+  const rearmedSession = manager.evaluate({ chatId: 'c5', contextPct: 85, contextSource: 'measured', sessionPct: 82, sessionSource: 'measured' });
+  assert('Session alert re-arms even when context alert fires on same tick',
+    bothRes.fired === true && bothRes.type === 'context' && rearmedSession.fired === true && rearmedSession.type === 'session');
+
   // 8. "Consider a new chat" line in drawer
   assert('shouldShowNewChatSuggestion false under 80% measured', shouldShowNewChatSuggestion(79, 'measured') === false);
   assert('shouldShowNewChatSuggestion true at 80% measured', shouldShowNewChatSuggestion(80, 'measured') === true);

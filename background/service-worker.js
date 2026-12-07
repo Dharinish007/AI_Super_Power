@@ -23,7 +23,7 @@ async function updateActionBadge(tabId, percent, estimated = false) {
   if (!chrome.action) return;
 
   try {
-    if (percent === null || percent === undefined) {
+    if (percent === null || percent === undefined || !Number.isFinite(percent)) {
       await chrome.action.setBadgeText({ tabId, text: '' });
       if (typeof chrome.action.setTitle === 'function') {
         await chrome.action.setTitle({ tabId, title: 'AI Context Monitor: open the side panel' });
@@ -64,6 +64,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 const EXPORT_STORAGE_KEY = 'export:pending';
 
+function newExportId() {
+  return globalThis.crypto?.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 // Context updates and export-tab handoff from content scripts
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'OPEN_EXPORT_TAB') {
@@ -78,10 +84,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ success: false, error: 'Session storage or tabs API unavailable' });
           return;
         }
+        const id = newExportId();
         await chrome.storage.session.set({
-          [EXPORT_STORAGE_KEY]: { html, createdAt: Date.now() }
+          [`${EXPORT_STORAGE_KEY}:${id}`]: { html, createdAt: Date.now() }
         });
-        await chrome.tabs.create({ url: chrome.runtime.getURL('export/export.html') });
+        await chrome.tabs.create({ url: chrome.runtime.getURL(`export/export.html?id=${encodeURIComponent(id)}`) });
         sendResponse({ success: true });
       } catch (err) {
         sendResponse({ success: false, error: err?.message || 'Failed to open export tab' });
@@ -91,11 +98,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type !== 'CONTEXT_UPDATED') return false;
+  if (typeof sender?.tab?.id !== 'number') {
+    sendResponse({ success: false });
+    return false;
+  }
 
   // Blank while the conversation is still loading, never "0%"
   const { percentage, awaitingData, estimated, evidenceType } = message.payload || {};
   const isEstimated = estimated === true || evidenceType === 'ESTIMATED';
-  updateActionBadge(sender.tab?.id, awaitingData ? null : percentage, isEstimated).then(() => sendResponse({ success: true }));
+  updateActionBadge(sender.tab.id, awaitingData ? null : percentage, isEstimated).then(() => sendResponse({ success: true }));
   return true; // Keep channel open for async response
 });
 

@@ -13,15 +13,16 @@ import { SettingsView } from './settings-view.js';
 import { connectPanel, panelStatus, isSupportedUrl, PAGE_CALLS } from '../../core/panel-channel.js';
 import { readSettings, SETTINGS_KEY } from '../../core/settings.js';
 import { CAPSULES_KEY, CAPSULE_HANDOFF_KEY, SKILLS_KEY } from '../../core/capsule.js';
+import { MEMORIES_KEY, MEMORY_INBOX_KEY } from '../../core/memory.js';
 import { formatChatExport } from '../widget/widget-state.js';
 import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-export.js';
 
 (async () => {
   const TABS = [ // Adding a feature = one entry here (+ a Settings section)
     { id: 'context', label: 'Context' },
-    { id: 'capsules', label: 'Capsules' },
-    { id: 'skills', label: 'Skills' }
+    { id: 'brain', label: '🧠 Brain' }
   ];
+  const BRAIN_TABS = [{ id: 'memory', label: 'Memory' }, { id: 'capsules', label: 'Capsules' }, { id: 'skills', label: 'Skills' }];
   const MESSAGES = {
     unsupported: 'Open ChatGPT, Claude or Gemini to see this chat\'s context.',
     reload: 'Reload this page to start.',
@@ -40,6 +41,7 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
   let channelError = null;
   let settings = await readSettings(storage);
   let active = 'context';
+  let brainTab = 'memory';
   let lastTab = 'context';
   const injectedTabs = new Set();
   let retryTimer = null;
@@ -83,6 +85,14 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
     if (t.title) { b.title = t.title; b.setAttribute('aria-label', t.title); }
     return [t.id, b];
   }));
+  const subnav = h('div', 'tabs sub', root);
+  subnav.setAttribute('role', 'tablist');
+  subnav.setAttribute('aria-label', 'Brain');
+  const subBtns = Object.fromEntries(BRAIN_TABS.map(t => {
+    const b = textButton(subnav, t.label, () => select('brain', t.id), 'tab');
+    b.setAttribute('role', 'tab');
+    return [t.id, b];
+  }));
   const empty = h('div', 'empty', root);
   const ctxView = ContextView(root, { settings, storage, actions: {
     refresh: async () => {
@@ -101,6 +111,7 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
       return null;
     },
     copyDiagnostics: async () => {
+      if (!link) return toast('No active tab connected');
       try {
         await navigator.clipboard.writeText(JSON.stringify((await link.call('diagnostics')) || { note: 'no state yet' }, null, 2));
         toast('Diagnostics copied');
@@ -120,12 +131,13 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
       }), format === 'json' ? 'application/json' : 'text/plain');
       toast(`Exported ${msgs.length} messages shown on the page`, 2500);
     },
-    saveAsCapsule: () => { select('capsules'); caps.capture(); },
-    startHandoff: () => { select('capsules'); caps.handoff(); },
+    saveAsCapsule: () => { select('brain', 'capsules'); caps.capture(); },
+    startHandoff: () => { select('brain', 'capsules'); caps.handoff(); },
     scrollToMessage: (target) => (link ? link.call('scrollToMessage', [target]).catch(() => false) : Promise.resolve(false))
   } });
-  const caps = CapsulePanel(root, { kind: 'capsule', storage, page, toast, reveal: () => select('capsules') });
-  const skills = CapsulePanel(root, { kind: 'skill', storage, page, toast, reveal: () => select('skills') });
+  const memory = CapsulePanel(root, { kind: 'memory', storage, page, toast, reveal: () => select('brain', 'memory') });
+  const caps = CapsulePanel(root, { kind: 'capsule', storage, page, toast, reveal: () => select('brain', 'capsules') });
+  const skills = CapsulePanel(root, { kind: 'skill', storage, page, toast, reveal: () => select('brain', 'skills') });
   const settingsView = SettingsView(root, {
     storage,
     onExportDiagnostics: async () => {
@@ -145,14 +157,6 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
     }
   });
 
-  const refreshTabVisibility = async () => {
-    try {
-      await storage.get([CAPSULES_KEY, SKILLS_KEY]);
-      show(tabBtns.capsules, true);
-      show(tabBtns.skills, true);
-    } catch (_) {}
-  };
-  refreshTabVisibility();
   render(); // Until the active tab is known
 
   // Tooltips: the native title, from data-tip (set by the shared components)
@@ -160,9 +164,10 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
   root.addEventListener('pointerover', tipFor);
   root.addEventListener('focusin', tipFor);
 
-  function select(id) {
+  function select(id, sub) {
     if (id !== 'settings') lastTab = id;
     active = id;
+    if (sub) brainTab = sub;
     render();
   }
 
@@ -230,10 +235,13 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
       show(ctxView.foot, false);
     }
 
-    show(caps.view, active === 'capsules');
-    show(skills.view, active === 'skills');
+    show(subnav, active === 'brain');
+    show(memory.view, active === 'brain' && brainTab === 'memory');
+    show(caps.view, active === 'brain' && brainTab === 'capsules');
+    show(skills.view, active === 'brain' && brainTab === 'skills');
     show(settingsView.el, active === 'settings');
     for (const [id, b] of Object.entries(tabBtns)) b.setAttribute('aria-selected', String(id === active));
+    for (const [id, b] of Object.entries(subBtns)) b.setAttribute('aria-selected', String(id === brainTab));
     const isSettings = active === 'settings';
     settingsBtn.b.setAttribute('aria-pressed', String(isSettings));
     settingsBtn.b.classList.toggle('active', isSettings);
@@ -242,11 +250,11 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
     root.classList.toggle('light', isLight);
   }
 
-  // A Capsule wait belongs to the tab it started in: end it when that tab's link goes
+  // A Capsule / Memory wait belongs to the tab it started in: end it when that tab's link goes
   function endWaits() {
-    const stopped = caps.stop();
+    const stopped = [caps.stop(), memory.stop()].some(Boolean);
     skills.stop();
-    if (stopped) toast('Capsule wait stopped: the tab changed');
+    if (stopped) toast('Wait stopped: the tab changed');
   }
 
   function setState(s) {
@@ -255,6 +263,7 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
       channelError = null;
       ctxView.update(s);
     }
+    memory.setView(s);
     caps.setView(s);
     skills.setView(s);
     render();
@@ -305,13 +314,13 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
               setState(null);
               if (retryCount === 0) {
                 autoInjectAndConnect(tab).then((ok) => {
-                  if (tabInfo.id === tab.id) {
+                  if (tabInfo.id === tab.id && tabInfo.url === tab.url) {
                     retryTimer = setTimeout(() => follow(tab, retryCount + 1), ok ? 150 : 400);
                   }
                 });
               } else {
                 retryTimer = setTimeout(() => {
-                  if (tabInfo.id === tab.id) follow(tab, retryCount + 1);
+                  if (tabInfo.id === tab.id && tabInfo.url === tab.url) follow(tab, retryCount + 1);
                 }, 400 * retryCount);
               }
               return;
@@ -333,7 +342,10 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
   const win = await chrome.windows.getCurrent();
   const activeTab = async () => (await chrome.tabs.query({ active: true, windowId: win.id }))[0];
   chrome.tabs.onActivated.addListener(({ windowId }) => { if (windowId === win.id) activeTab().then(follow); });
-  chrome.tabs.onUpdated.addListener((_id, info, tab) => { if (tab.active && tab.windowId === win.id && (info.url || info.status)) follow(tab); });
+  chrome.tabs.onUpdated.addListener((id, info, tab) => {
+    if (info.status === 'loading') injectedTabs.delete(id);
+    if (tab.active && tab.windowId === win.id && (info.url || info.status)) follow(tab);
+  });
   chrome.storage.onChanged.addListener((ch, area) => {
     if (area !== 'local') return;
     if (ch[SETTINGS_KEY]) {
@@ -347,11 +359,13 @@ import { buildDiagnosticsReport } from '../../features/diagnostics/diagnostics-e
     }
     if (ch[CAPSULES_KEY] || ch[CAPSULE_HANDOFF_KEY]) caps.refresh();
     if (ch[SKILLS_KEY]) skills.refresh();
+    if (ch[MEMORIES_KEY] || ch[MEMORY_INBOX_KEY]) memory.refresh();
   });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
   window.addEventListener('unload', () => ctxView.destroy());
 
   settingsView.update(settings);
+  memory.refresh();
   caps.refresh();
   skills.refresh();
   follow(await activeTab());

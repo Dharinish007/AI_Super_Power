@@ -71,7 +71,6 @@ export class ExportDialog {
     this.selectedFormat = ['markdown', 'pdf', 'excel'].includes(defaultFormat) ? defaultFormat : 'markdown';
     this.onClose = onClose;
     this.container = null;
-    this.overlay = null;
 
     // If default was excel but no tables, fallback to markdown
     if (this.selectedFormat === 'excel' && this.tables.length === 0) {
@@ -276,18 +275,7 @@ export class ExportDialog {
       downloadFile(md, `${slug}.md`, 'text/markdown;charset=utf-8');
     } else if (this.selectedFormat === 'pdf') {
       const html = toPrintHtml(this.data);
-      if (this.data?.provider === 'Claude') {
-        this._openClaudePrintTab(html, slug);
-      } else {
-        const win = window.open('', '_blank');
-        if (win) {
-          win.document.open();
-          win.document.write(html);
-          win.document.close();
-        } else {
-          downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
-        }
-      }
+      this._openPrintTab(html, slug);
     } else if (this.selectedFormat === 'excel') {
       const xlsx = toExcel(this.data, this.tables);
       downloadFile(xlsx, `${slug}.xlsx`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -296,7 +284,7 @@ export class ExportDialog {
     this.close();
   }
 
-  _openClaudePrintTab(html, slug) {
+  _openPrintTab(html, slug) {
     const fallback = (reason) => {
       console.warn(`[AI Context Monitor] Print tab unavailable (${reason}); downloading HTML fallback.`);
       downloadFile(html, `${slug}.html`, 'text/html;charset=utf-8');
@@ -304,19 +292,27 @@ export class ExportDialog {
     const send = typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function'
       ? chrome.runtime.sendMessage.bind(chrome.runtime)
       : null;
-    if (!send) {
-      fallback('runtime unavailable');
+    if (send) {
+      try {
+        send({ type: 'OPEN_EXPORT_TAB', payload: { html } }, (res) => {
+          const lastErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
+          if (lastErr || !res?.success) {
+            fallback(lastErr?.message || res?.error || 'tab open failed');
+          }
+        });
+      } catch (err) {
+        fallback(err?.message || 'sendMessage threw');
+      }
       return;
     }
-    try {
-      send({ type: 'OPEN_EXPORT_TAB', payload: { html } }, (res) => {
-        const lastErr = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
-        if (lastErr || !res?.success) {
-          fallback(lastErr?.message || res?.error || 'tab open failed');
-        }
-      });
-    } catch (err) {
-      fallback(err?.message || 'sendMessage threw');
+    const win = window.open('', '_blank', 'noopener,noreferrer');
+    if (win) {
+      win.document.open();
+      win.document.write(html);
+      win.document.close();
+      win.document.querySelector?.('.print-button')?.addEventListener?.('click', () => win.print?.());
+    } else {
+      fallback('popup blocked');
     }
   }
 

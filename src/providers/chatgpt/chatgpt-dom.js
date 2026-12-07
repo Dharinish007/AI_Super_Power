@@ -64,12 +64,14 @@ export class ChatGPTDOMObserver {
     }
 
     // Also monitor URL/SPA navigation changes
-    window.addEventListener('popstate', () => this.handleNavigation());
+    this._onPopState = () => this.handleNavigation();
+    window.addEventListener('popstate', this._onPopState);
     this.pollUrlChange();
     // Background tabs throttle timers (up to once a minute); re-read as soon as the tab is shown again
-    document.addEventListener('visibilitychange', () => {
+    this._onVisibilityChange = () => {
       if (document.visibilityState === 'visible') this.triggerUpdate();
-    });
+    };
+    document.addEventListener('visibilitychange', this._onVisibilityChange);
 
     // Initial trigger
     this.triggerUpdate();
@@ -138,7 +140,8 @@ export class ChatGPTDOMObserver {
    * Checks for SPA conversation route changes (/c/:id).
    */
   pollUrlChange() {
-    setInterval(() => {
+    if (this._pollTimer) clearInterval(this._pollTimer);
+    this._pollTimer = setInterval(() => {
       if (typeof window !== 'undefined' && window.location.href !== this.lastUrl) {
         this.handleNavigation();
       }
@@ -181,6 +184,18 @@ export class ChatGPTDOMObserver {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this._pollTimer) {
+      clearInterval(this._pollTimer);
+      this._pollTimer = null;
+    }
+    if (this._onPopState && typeof window !== 'undefined') {
+      window.removeEventListener('popstate', this._onPopState);
+      this._onPopState = null;
+    }
+    if (this._onVisibilityChange && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._onVisibilityChange);
+      this._onVisibilityChange = null;
     }
   }
 }
